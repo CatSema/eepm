@@ -415,7 +415,7 @@ check_command()
         epm_cmd=full_upgrade
         direct_args=1
         ;;
-    release-upgrade|upgrade-release|upgrade-system|release-switch)  # HELPCMD: upgrade/switch whole system to the release in arg (default: next (latest) release)
+    release-upgrade|upgrade-release|upgrade-system|release-switch)  # HELPCMD: upgrade/switch whole system to the release in arg (default: next (latest) release), use --offline for Fedora offline upgrade with reboot
         epm_cmd=release_upgrade
         direct_args=1
         ;;
@@ -715,14 +715,6 @@ check_filenames()
         # hack for abs path: TODO: reasons
         elif { [ -f "$opt" ] && rhas "$opt" "[/\.]" ; } || { is_abs_path "$opt" && ! rhas "$opt" "[()]" ; } ; then
             has_space "$opt" && warning 'There are space(s) in filename $opt, it is not supported. Skipped' && continue
-            # resolve symlinks for correct access check by root
-            local resolved
-            resolved="$(realpath "$opt" 2>/dev/null)" || continue
-            if has_space "$resolved" ; then
-                warning "Resolved path of $opt has space(s), using symlink path"
-            else
-                opt="$resolved"
-            fi
             [ -n "$pkg_files" ] && pkg_files="$pkg_files $opt" || pkg_files="$opt"
         else
             has_space "$opt" && warning 'There are space(s) in package name $opt, it is not supported. Skipped.' && continue

@@ -46,7 +46,7 @@ epm_provides_files()
             local soname
             soname="$(LC_ALL=C a="" readelf -d "$pkg_files" 2>/dev/null | grep "(SONAME)" | sed -e 's|.*\[\(.*\)\]|\1|')"
             if [ -n "$soname" ] ; then
-                if file -L "$pkg_files" | grep -q " ELF 64-bit " ; then
+                if [ "$(get_elf_class "$pkg_files")" = "64" ] ; then
                     echo "$soname()(64bit)"
                 else
                     echo "$soname"
@@ -78,10 +78,11 @@ case $PMTYPE in
             CMD="rpm -q --provides"
         else
             EXTRA_SHOWDOCMD=' | grep "Provides:"'
+            set_aptcache
             if [ -n "$short" ] ; then
-                docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||' -e 's| .*||'
+                docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||' -e 's| .*||'
             else
-                docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||'
+                docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||'
             fi
             return
         fi
@@ -143,7 +144,8 @@ case $PMTYPE in
             return
         else
             EXTRA_SHOWDOCMD=' | grep "Provides:"'
-            docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' | grep -v "^Provides:"
+            set_aptcache
+            docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' | grep -v "^Provides:"
             return
         fi
         ;;

@@ -158,7 +158,8 @@ __get_alt_mirror_url_by_host()
 # instead of the default ftp.basealt.ru. The mirror is reused ONLY if its host is one of
 # the known ALT mirrors (listed in mirrors-alt.list); unknown hosts fall back to the
 # default. The returned URL is the mirror root (includes the ALTLinux path segment),
-# so callers append only <branch>/<arch>. Optional $1 = repo (sisyphus, p10, ...)
+# so callers append only <branch>/<arch>. The scheme (http/https) is taken from
+# the configured repo line. Optional $1 = repo (sisyphus, p10, ...)
 # to prefer a line for the same branch. Prints base URL; returns non-zero if no
 # known mirror is configured.
 __get_alt_mirror_baseurl()
@@ -180,7 +181,11 @@ __get_alt_mirror_baseurl()
     [ -n "$host" ] || return 1
     # reuse the mirror only if its host is one of the known ALT mirrors
     __get_alt_mirror_hosts 2>/dev/null | grep -Fxq "$host" || return 1
-    __get_alt_mirror_url_by_host "$host"
+    local mirror_url
+    mirror_url="$(__get_alt_mirror_url_by_host "$host")" || return 1
+    [ -n "$mirror_url" ] || return 1
+    # keep the scheme of the configured repo: apt-https may be not installed
+    echo "${url%%://*}://${mirror_url#*://}"
 }
 
 # Usage:
@@ -255,6 +260,14 @@ EOF
     # (refresh: drop dangling links from a previous run, then link current files)
     find "$__EPM_APT_TMPDIR/lists/" -maxdepth 1 -type l ! -exec test -e {} \; -delete 2>/dev/null
     ln -sf /var/lib/apt/lists/*.* "$__EPM_APT_TMPDIR/lists/" 2>/dev/null
+    # deb822 system sources (Debian 12+, Ubuntu 24.04+) are missed in __get_system_sourceslist output: use them as is
+    find "$__EPM_APT_TMPDIR/sourceparts/" -maxdepth 1 -name "*.sources" -delete 2>/dev/null
+    [ -n "$EPM_APT_SOURCES_LIST" ] && return
+    local f
+    for f in "${EPM_APT_SOURCES_ROOT:-}/etc/apt/sources.list.d"/*.sources ; do
+        [ -s "$f" ] || continue
+        ln -s "$f" "$__EPM_APT_TMPDIR/sourceparts/"
+    done
 }
 
 # Output current system sources.list content to stdout
@@ -278,11 +291,11 @@ __get_system_sourceslist()
 # args: task_number [task_number ...]
 __generate_task_sourceslist()
 {
-    local tn
+    local tn res=0
     for tn in "$@" ; do
         local url="https://git.altlinux.org/tasks/$tn/build/repo"
-        url="$(eget --get-real-url "$url")" || { warning "Can't access task $tn repo" ; continue ; }
-        local arch
+        url="$(eget --get-real-url "$url")" || { warning "Can't access task $tn repo" ; res=1 ; continue ; }
+        local arch found=''
         for arch in noarch $DISTRARCH $([ "$DISTRARCH" = "x86_64" ] && echo "x86_64-i586") ; do
             eget --check-url "$url/$arch/base/" 2>/dev/null || continue
             local rd="$(eget --list "$url/$arch/RPMS.*" 2>/dev/null)"
@@ -290,8 +303,12 @@ __generate_task_sourceslist()
             local comp="$(echo "$rd" | sed -e 's|/*$||' -e 's|.*\.||')"
             [ "$comp" = "*" ] && continue
             echo "rpm $url $arch $comp"
+            found=1
         done
+        # without the task repo apt silently takes the same named packages from the system repos
+        [ -n "$found" ] || { warning 'Task $tn repo is not available.' ; res=1 ; }
     done
+    return $res
 }
 
 # Setup temporary APT directory with branch repo and run update
@@ -310,7 +327,9 @@ __use_tmp_apt_for_tasks()
 {
     load_helper epm-update
     __setup_tmp_apt_dir
-    { __get_system_sourceslist ; echo ; __generate_task_sourceslist "$@" ; } > "$__EPM_APT_TMPDIR/sources.list"
+    local tasklist
+    tasklist="$(__generate_task_sourceslist "$@")" || return
+    { __get_system_sourceslist ; echo ; echo "$tasklist" ; } > "$__EPM_APT_TMPDIR/sources.list"
     # tolerate partial failures (some system repos may have broken GPG keys etc.)
     __epm_update || warning "Some repos failed to update, but continuing anyway"
 }
@@ -409,17 +428,20 @@ __use_tmp_dnf_for_tasks()
     local tn url vendor arch comp
     __EPM_DNF_REPO_OPTIONS=''
     for tn in "$@" ; do
-        url="$(eget --get-real-url "https://git.altlinux.org/tasks/$tn/build/repo")" || { warning "Can't access task $tn repo" ; continue ; }
+        url="$(eget --get-real-url "https://git.altlinux.org/tasks/$tn/build/repo")" || { warning "Can't access task $tn repo" ; return 1 ; }
         url="${url%/}"
         vendor="$(get_task_sign "$tn" | tr -d '[]')"
+        local found=''
         while read -r arch comp ; do
             [ -n "$comp" ] || continue
             __EPM_DNF_REPO_OPTIONS="$__EPM_DNF_REPO_OPTIONS $(__alt_dnf_aptrpm_repo_options "tmp-task-$tn-$arch" "$url/$arch" "$comp" "$vendor")"
+            found=1
         done <<EOF
 $(__alt_dnf_aptrpm_probe_url "$url")
 EOF
+        # without the task repo dnf silently takes the same named packages from the system repos
+        [ -n "$found" ] || { warning 'Task $tn repo is not available.' ; return 1 ; }
     done
-    [ -n "$__EPM_DNF_REPO_OPTIONS" ]
 }
 
 # Enable named repo (even if disabled) for dnf

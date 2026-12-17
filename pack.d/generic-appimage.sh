@@ -45,8 +45,9 @@ PRODUCT="${PRODUCT/_linux/}"
 
 # try separate VERSION from PRODUCT
 if [ -z "$VERSION" ] ; then
-    # match version with optional v/V prefix and pre-release suffix like -b1, -rc1, -beta
-    vermatch="$(echo "$PRODUCT" | grep -o -P "[-_.][vV]?[0-9]+(?:\.[0-9]+)*(?:-(?:alpha|beta|rc|b|a|pre|dev|nightly)[0-9]*)?" | head -n1)"
+    # match version with optional v/V prefix, pre-release suffix like -b1, -rc1, -beta, ~beta (but not -amd64)
+    # and numeric build suffixes like -4, -2.3.14, +2.3.14
+    vermatch="$(echo "$PRODUCT" | grep -o -P "[-_.][vV]?[0-9]+(?:\.[0-9]+)*(?:[-~](?:alpha|beta|rc|b|a|pre|dev|nightly)[0-9]*(?![A-Za-z]))?(?:[-+][0-9]+(?:\.[0-9]+)*)*" | head -n1)"
     # strip the whole matched part (separator and v prefix included) from PRODUCT
     [ -n "$vermatch" ] && PRODUCT="$(echo "$PRODUCT" | sed -e "s|$vermatch.*||")"
     [ -n "$vermatch" ] && VERSION="$(echo "$vermatch" | sed -e 's|^[-_.]||' -e 's|^[vV]||')"
@@ -61,9 +62,11 @@ DESKTOPFILE="$(echo $BASEDIR/*.desktop | head -n1)"
 
 # try get version from X-AppImage-Version
 if [ -z "$VERSION" ] ; then
-    str="$(grep '^X-AppImage-Version=[0-9]' $DESKTOPFILE)"
-    if [ -n "$str" ] ; then
-        VERSION="$(echo $str | sed -e 's|.*X-AppImage-Version=||')"
+    str="$(grep -m1 '^X-AppImage-Version=' $DESKTOPFILE | sed -e 's|^X-AppImage-Version=||')"
+    if rhas "$str" "^[0-9]" ; then
+        VERSION="$str"
+    else
+        bad_appimage_version="$str"
     fi
 fi
 
@@ -71,6 +74,10 @@ fi
 # https://github.com/neovide/neovide/releases/download/0.12.2/neovide.AppImage
 if [ -z "$VERSION" ] && rhas "$URL" "github.com.*/releases/download" ; then
     VERSION="$(echo "$URL" | sed -e 's|.*/releases/download/||' -e "s|/$alpkg||")"
+fi
+
+if [ -z "$VERSION" ] && [ -n "$bad_appimage_version" ] ; then
+    fatal "X-AppImage-Version=$bad_appimage_version from $(basename $DESKTOPFILE) does not start with a digit. Set the package version explicitly: EPM_REPACK_VERSION=<version> epm repack $alpkg"
 fi
 
 [ -n "$VERSION" ] || fatal "Can't get version from $TAR. You can rename the file like name-version.AppImage. Please, inform upstream about https://docs.appimage.org/reference/desktop-integration.html (X-AppImage-Version field)"
@@ -103,7 +110,8 @@ EOF
 [ -n "$yaml_license" ] && echo "license: $yaml_license" >> $PKGNAME.eepm.yaml
 [ -n "$yaml_url" ] && echo "url: $yaml_url" >> $PKGNAME.eepm.yaml
 
-chmod og-w -R $BASEDIR
+# Some AppImages ship read-only files and directories that repack needs to modify.
+chmod -R u+w,og-w "$BASEDIR"
 chmod a+rX -R $BASEDIR
 
 # fix ELF executables permissions (7z doesn't preserve permissions from squashfs)

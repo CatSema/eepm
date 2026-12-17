@@ -27,7 +27,8 @@ local CMD
 local string="$*"
 case $PMTYPE in
     apt-rpm|apt-dpkg)
-        CMD="apt-cache search --"
+        set_aptcache
+        CMD="$APTCACHE search --"
         ;;
     apm-rpm)
         docmd apm system search -- $string
@@ -197,7 +198,7 @@ __epm_search_make_grep()
     listN=$(__convert_glob__to_regexp "$listN")
 
     if [ -n "$short" ] ; then
-        echon " | sed -e \"s| .*||g\""
+        echon " | sed -e \"s|^[[:blank:]]*||\" -e \"s|[[:blank:]].*||\""
     fi
 
     [ -n "$listN" ] && echon " | grep -E -i -v -- \"$listN\""

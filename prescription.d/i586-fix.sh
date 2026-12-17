@@ -16,13 +16,13 @@ repo="$(epm print info -r)"
 for i in glibc-nss glibc-gconv-modules \
          libnm \
          sssd-client \
-         primus \
          libvulkan1 \
          libd3d \
          libgamemodeauto0 \
          vkBasalt \
          mangohud \
          libfreetype \
+         pipewire-libs \
          $(epmqp --short libnss | grep "^libnss-" | grep -v "libnss-fallback") \
          $(epmqp --short xorg-dri | grep "^xorg-dri-")
 do

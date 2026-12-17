@@ -22,6 +22,25 @@ warning()
 
 # compatibility layer
 
+# print ELF class of the file (32 or 64), fail if it is not an ELF file
+# reads the header with od (coreutils), so it does not need the file utility
+# the same as get_elf_class in bin/epm-sh-functions
+get_elf_class()
+{
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    case "$(od -An -tx1 -N5 "$1" 2>/dev/null | tr -d ' \n')" in
+        7f454c4601)
+            echo 32
+            ;;
+        7f454c4602)
+            echo 64
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 # check if <arg> is a real command
 is_command()
 {
@@ -230,6 +249,8 @@ mark_config_noreplace()
 {
     local file="$1"
     [ -n "$file" ] || return
+    # drop %config added for deb conffiles
+    subst "s|^%config \"$file\"$|\"$file\"|" $SPEC
     subst "s|\"$file\"|%config(noreplace) \"$file\"|" $SPEC
     subst "s|^$file$|%config(noreplace) $file|" $SPEC
 }
@@ -291,7 +312,7 @@ install_file()
 create_file()
 {
     local t="$1"
-    install_file /dev/stdin $t
+    install_file /dev/stdin "$t"
 }
 
 create_exec_file()
@@ -490,6 +511,34 @@ add_obsoletes()
     __add_tag_after_d "Obsoletes: $*"
 }
 
+# Usage: set_alt_alternatives PRIORITY ALTERNATIVE_PATH ...
+set_alt_alternatives()
+{
+    local priority="$1"
+    local alternative
+    shift
+    subst "s|%files|%files\n/etc/alternatives/packages.d/$PRODUCT|" "$SPEC"
+    mkdir -p "$BUILDROOT/etc/alternatives/packages.d/"
+    : > "$BUILDROOT/etc/alternatives/packages.d/$PRODUCT"
+    for alternative in "$@" ; do
+        # Versioned file provides are not supported by eepm-rpm-build.
+        add_provides "$alternative"
+        printf '%s\t%s\t%s\n' "$alternative" "/usr/bin/$PRODUCT" "$priority" >> "$BUILDROOT/etc/alternatives/packages.d/$PRODUCT"
+    done
+}
+
+set_alt_browser_alternatives()
+{
+    add_provides webclient
+    set_alt_alternatives "$1" /usr/bin/xbrowser /usr/bin/x-www-browser
+}
+
+set_alt_terminal_alternatives()
+{
+    add_provides x-terminal-emulator xvt
+    set_alt_alternatives "$1" /usr/bin/xvt /usr/bin/x-terminal-emulator
+}
+
 add_provides()
 {
     [ -n "$1" ] || return
@@ -524,7 +573,7 @@ add_unirequires()
     # FIXME: use package arch, not system arch
     if [ "$EPMARCH" = "64" ] ; then
         while IFS= read -r file ; do
-            if file "$file" | grep -q "ELF 32-bit" ; then
+            if [ "$(get_elf_class "$file")" = "32" ] ; then
                 X32_ARCH="true"
                 break
             fi
@@ -582,10 +631,22 @@ __get_binary_requires()
     # *.musl.node: Node native addons built for musl carry NEEDED libc.so (musl
     # SONAME), unsatisfiable on glibc; never loaded anyway (Node uses *.glibc.node).
     info "  Getting executable requires ..."
-    epm req --short $(find "$fdir" $findex -type f -executable ! -name "*.musl.node") </dev/null 2>/dev/null
+    find "$fdir" $findex -type f -executable ! -name "*.musl.node" | (
+        set --
+        while IFS= read -r filename ; do
+            set -- "$@" "$filename"
+        done
+        [ "$#" -eq 0 ] || epm req --short "$@" </dev/null 2>/dev/null
+    )
 
     info "  Getting libs requires ..."
-    epm req --short $(find "$fdir" $findex -type f -name "lib*.so*" ! -name "*.musl.node") </dev/null 2>/dev/null
+    find "$fdir" $findex -type f -name "lib*.so*" ! -name "*.musl.node" | (
+        set --
+        while IFS= read -r filename ; do
+            set -- "$@" "$filename"
+        done
+        [ "$#" -eq 0 ] || epm req --short "$@" </dev/null 2>/dev/null
+    )
 }
 
 __get_library_provides()
@@ -595,7 +656,7 @@ __get_library_provides()
     epm assure objdump binutils >&2 || fatal "Can't install needed binutils package"
 
     info "  Getting internal provides ..."
-    for libso in $(find "$fdir" -name "lib*.so*") ; do
+    find "$fdir" -name "lib*.so*" | while IFS= read -r libso ; do
         a="" objdump -p "$libso" | grep "SONAME" | sed -e 's|.* ||'
         basename "$libso"
     done

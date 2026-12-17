@@ -176,6 +176,7 @@ get_task_packages()
             fi
             continue
         fi
+        [ "$(get_task_state "$tn")" = "FAILED" ] && warning 'Task $tn state is FAILED, its packages may be broken or incomplete.'
         get_task_packages_list "$tn"
         [ "$DISTRARCH" = "x86_64" ] || continue
         get_task_arepo_status "$tn" || continue
@@ -229,6 +230,17 @@ __alt_dnf_repo_type()
         return
     fi
     echo "rpm-md"
+}
+
+# eget needs wget or curl (to download the mirror key for dnf)
+# dnf has no repos yet when ALT is switching to dnf, so install curl via apt then
+__alt_assure_downloader()
+{
+    is_command curl && return
+    is_command wget && return
+    try_assure_exists curl && return
+    is_command apt-get && PMTYPE=apt-rpm try_assure_exists curl && return
+    fatal 'There are no wget nor curl in the system. Install something with $ epm install curl'
 }
 
 # check if dnf uses APT-RPM repos (type=apt-rpm) from /etc/yum.repos.d
@@ -433,4 +445,10 @@ __alt_dnf_installonly_opt()
     modules="$(estrlist union "$* $(a='' rpm -qa --qf '%{NAME}\n' 'kernel-modules-*' 2>/dev/null)")"
     [ -n "$modules" ] || return 0
     echo "--setopt=installonlypkgs=$cur,$(echo $modules | tr ' ' ',')"
+}
+
+# check if any kernel package is installed (there are no kernels in containers)
+__alt_has_installed_kernels()
+{
+    a='' rpm -qa 'kernel-image-*' 2>/dev/null | grep -q .
 }

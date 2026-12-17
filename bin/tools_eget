@@ -1747,7 +1747,8 @@ __aria2()
 {
     [ "$USEOUTPUTDIR" ] && set -- -d "$USEOUTPUTDIR" "$@"
     [ "$showprogress" ] && set -- --show-console-readout=true "$@"
-    # aria2 has no direct quiet flag, but --show-console-readout=false reduces output
+    # --show-progress overrides --quiet for aria2
+    [ "$quiet" ] && [ -z "$showprogress" ] && set -- --quiet=true "$@"
     if [ "$READTIMEOUT_VALUE" ] ; then
         docmd timeout "${READTIMEOUT_VALUE}s" $ARIA2 $EGET_ARIA2_OPTIONS "$@"
     else
@@ -1783,10 +1784,13 @@ url_sget()
        scat "$URL"
        return
     elif [ -n "$2" ] ; then
+       # aria2 -o is relative to the download dir (-d), so split the path
+       local OUTDIR="$(dirname "$2")"
+       local OUTNAME="$(basename "$2")"
        if [ -n "$TIMESTAMPING" ] ; then
-           __timestamping_download "$URL" "$2" "download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -o \"$2\" \"$URL\""
+           __timestamping_download "$URL" "$2" "download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -d \"$OUTDIR\" -o \"$OUTNAME\" \"$URL\""
        else
-           download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -o "$2" "$URL"
+           download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -d "$OUTDIR" -o "$OUTNAME" "$URL"
        fi
        return
     fi

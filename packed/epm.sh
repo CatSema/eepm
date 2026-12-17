@@ -40,7 +40,7 @@ SHAREDIR="$PROGDIR"
 # will replaced with /etc/eepm during install
 CONFIGDIR="$PROGDIR/../etc"
 
-export EPMVERSION="3.64.70"
+export EPMVERSION="3.64.76"
 
 # package, single (file), pipe, git
 EPMMODE="package"
@@ -254,6 +254,14 @@ sudocmd()
     sudorun "$@"
 }
 
+sudocmd_dnf()
+{
+    sudocmd $DNFCMD $(subst_option dryrun --assumeno) "$@"
+    local RES=$?
+    [ -n "$dryrun" ] && return 0
+    return $RES
+}
+
 sudocmd_foreach()
 {
     local cmd pkg
@@ -379,6 +387,11 @@ sed_escape_relaxed()
 subst_option()
 {
     eval "[ -n \"\$$1\" ]" && echo "$2" || echo "$3"
+}
+
+exp_with_rpm_version()
+{
+    sed -e 's|\([^ =]\)=\([^ ]\)|\1-\2|g'
 }
 
 store_output()
@@ -561,8 +574,23 @@ set_sudo()
         return "$SUDO_TESTED"
     fi
 
+    if [ "$nofail" = "preview" ] ; then
+        # Show the intended escalation without invoking sudo or asking for credentials.
+        SUDO="$SUDO_CMD"
+        if ! is_command $SUDO_CMD && is_command run0 && [ -r /dev/tty ] && [ -w /dev/tty ] ; then
+            SUDO="run0"
+        fi
+        SUDO_TESTED="0"
+        return 0
+    fi
+
     if ! is_command $SUDO_CMD ; then
-        [ "$nofail" = "nofail" ] || SUDO="fatal 'For this operation run epm under root, or install and tune sudo (http://altlinux.org/sudo)'"
+        if is_command run0 && [ -r /dev/tty ] && [ -w /dev/tty ] ; then
+            SUDO="run0"
+            SUDO_TESTED="0"
+            return "$SUDO_TESTED"
+        fi
+        [ "$nofail" = "nofail" ] || SUDO="fatal 'For this operation run epm under root, or configure sudo (http://altlinux.org/sudo), doas or run0'"
         SUDO_TESTED="2"
         return "$SUDO_TESTED"
     fi
@@ -602,6 +630,30 @@ set_sudo()
 sudo_allowed()
 {
     set_sudo nofail
+}
+
+APTCACHE=''
+set_aptcache()
+{
+    [ -n "$APTCACHE" ] && return 0
+    APTCACHE='apt-cache'
+    is_root && return 0
+    [ -d /var/cache/apt ] || return 0
+    [ -r /var/cache/apt/pkgcache.bin ] && return 0
+    # temporary apt config (-c) has its own cache
+    [ -n "$__EPM_APT_REPO_OPTIONS" ] && return 0
+    # -N: do not extend the cached sudo password (sudo >= 1.9; with older sudo the check fails)
+    if [ -z "$EPMNOSUDO" ] && is_command $SUDO_CMD && $SUDO_CMD -n -N true 2>/dev/null ; then
+        APTCACHE="$SUDO_CMD -n -N apt-cache"
+        return 0
+    fi
+    [ "$1" = "--tmpcache" ] || return 0
+    [ -z "$APT_CONFIG" ] || return 0
+    local dir
+    dir="$(mktemp -d "${BIGTMPDIR:-/var/tmp}/eepm-apt-cache.XXXXXX")" || return 0
+    remove_on_exit "$dir"
+    printf 'Dir::Cache::pkgcache "%s";\nDir::Cache::srcpkgcache "%s";\n' "$dir/pkgcache.bin" "$dir/srcpkgcache.bin" > "$dir/apt.conf" || return 0
+    export APT_CONFIG="$dir/apt.conf"
 }
 
 withtimeout()
@@ -1086,6 +1138,22 @@ eget()
     internal_tools_eget "$@"
 }
 
+get_elf_class()
+{
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    case "$(od -An -tx1 -N5 "$1" 2>/dev/null | tr -d ' \n')" in
+        7f454c4601)
+            echo 32
+            ;;
+        7f454c4602)
+            echo 64
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 is_package_file()
 {
     local t
@@ -1136,7 +1204,7 @@ get_package_type()
             return
             ;;
         *)
-            if [ -r "$1" ] && file -L "$1" | grep -q " ELF " ; then
+            if get_elf_class "$1" >/dev/null ; then
                 echo "ELF"
                 return
             fi
@@ -1753,6 +1821,7 @@ __epm_addrepo_alt_dnf_mirror_key()
     local tmpfile
     tmpfile=$(mktemp) || fatal
     remove_on_exit $tmpfile
+    __alt_assure_downloader
     eget -q -O- "$ALT_DNF_MIRROR_KEYURL" >$tmpfile && [ -s $tmpfile ] || fatal 'Can'\''t download $ALT_DNF_MIRROR_KEYURL'
     assure_exists gpg gnupg2
     a='' gpg --with-colons --with-fingerprint $tmpfile 2>/dev/null | grep -q "^fpr:.*:$ALT_DNF_MIRROR_KEYFPR:" || fatal 'Wrong key in $ALT_DNF_MIRROR_KEYURL (expected fingerprint $ALT_DNF_MIRROR_KEYFPR)'
@@ -2753,7 +2822,8 @@ __epm_orphan_altrpm()
         docmd $DNFCMD -q repoquery --qf '%{name}\n' --extras
         return
     fi
-    docmd apt-cache list-extras
+    set_aptcache
+    docmd $APTCACHE list-extras
 }
 
 epm_autoorphans()
@@ -2916,8 +2986,9 @@ __epm_autoremove_altrpm_pp()
 
     local flag=
 
-    showcmd "apt-cache list-nodeps | grep -E -- \"$libexclude\""
-    fullpkgs=$(a= apt-cache list-nodeps | grep -E -- "$libexclude" )
+    set_aptcache
+    showcmd "$APTCACHE list-nodeps | grep -E -- \"$libexclude\""
+    fullpkgs=$(a= $APTCACHE list-nodeps | grep -E -- "$libexclude" )
     pkgs=$(skip_manually_installed $fullpkgs)
 
     if [ -n "$dryrun" ] ; then
@@ -2984,8 +3055,9 @@ __epm_autoremove_altrpm_lib()
     esac
 
     # https://www.altlinux.org/APT_в_ALT_Linux/Советы_по_использованию#apt-cache_list-nodeps
-    showcmd "apt-cache list-nodeps | grep -E -- \"$libgrep\""
-    fullpkgs=$(a= apt-cache list-nodeps | grep -E -- "$libgrep" \
+    set_aptcache
+    showcmd "$APTCACHE list-nodeps | grep -E -- \"$libgrep\""
+    fullpkgs=$(a= $APTCACHE list-nodeps | grep -E -- "$libgrep" \
         | sed -e "s/[-\.]32bit$//g" \
         | grep -E -v -- "$develrule" \
         | grep -E -v -- "-(debuginfo)$" \
@@ -3116,8 +3188,7 @@ case $BASEDISTRNAME in
         if [ "$PMTYPE" != "apt-rpm" ] ; then
             [ -n "$direct" ] && fatal "--direct is supported only with apt-rpm"
             [ -n "$1" ] && fatal "Please, run autoremove without args. Check epm autoremove --help to available commands."
-            # dnf returns error on --assumeno
-            sudocmd $DNFCMD $(subst_option non_interactive -y) $(subst_option dryrun --assumeno) autoremove || [ -n "$dryrun" ] || return
+            sudocmd_dnf $(subst_option non_interactive -y) autoremove || return
             docmd epm remove-old-kernels $dryrun
             return
         fi
@@ -3153,7 +3224,12 @@ case $BASEDISTRNAME in
         return
         ;;
     "astra")
-        [ -n "$force" ] || fatal "It seems AstraLinux does no support autoremove correctly. You can rerun the command with --force option to get into trouble."
+        # apt-get autoremove proposes to remove the fly desktop on AstraLinux 1.7 and older (bug 16370), works on 1.8+
+        case "$DISTRVERSION" in
+            1.[0-7]|1.[0-7].*|2.*)
+                [ -n "$force" ] || fatal "It seems AstraLinux does no support autoremove correctly. You can rerun the command with --force option to get into trouble."
+                ;;
+        esac
         ;;
     *)
         ;;
@@ -3186,7 +3262,7 @@ case $PMTYPE in
         done
         ;;
     dnf-rpm|dnf5-rpm)
-        sudocmd $DNFCMD $(subst_option non_interactive -y) $(subst_option dryrun --assumeno) autoremove
+        sudocmd_dnf $(subst_option non_interactive -y) autoremove
         ;;
     # see autoorhans
     #urpm-rpm)
@@ -3255,8 +3331,9 @@ esac
 __epm_changelog_apt()
 {
     local i
+    set_aptcache
     for i in $@ ; do
-        docmd apt-cache show $i | grep -A 1000 "^Changelog:"
+        docmd $APTCACHE show $i | grep -A 1000 "^Changelog:"
     done
 }
 
@@ -3854,11 +3931,36 @@ update_repo_if_needed()
 
 }
 
+__epm_installed_names()
+{
+    local i
+    for i in "$@" ; do
+        if [ ! -f "$i" ] ; then
+            echo "$i"
+            continue
+        fi
+        case "$i" in
+            *.rpm)
+                a='' rpm -qp --queryformat '%{NAME}\n' "$i" 2>/dev/null
+                ;;
+            *.deb)
+                a='' dpkg-deb --show --showformat='${Package}\n' "$i" 2>/dev/null
+                ;;
+        esac
+    done
+}
+
 save_installed_packages()
 {
+    local list="$epm_vardir/installed-via-epm"
+    local new
     [ -d $epm_vardir ] || return 0
+    new="$(__epm_installed_names "$@" | grep -v '^$')"
+    # add only names not saved yet, keep packages from previous installs
+    [ -s "$list" ] && new="$(echo "$new" | grep -v -x -F -f "$list")"
+    [ -n "$new" ] || return 0
     set_sudo
-    estrlist list "$@" | sudorun tee $epm_vardir/installed-via-epm >/dev/null
+    echo "$new" | sudorun tee -a "$list" >/dev/null
 }
 
 check_manually_installed()
@@ -4034,7 +4136,8 @@ case $PMTYPE in
             CMD="rpm -q --conflicts"
         else
             EXTRA_SHOWDOCMD=' | grep "Conflicts:"'
-            docmd apt-cache show $pkg_names | grep "Conflicts:"
+            set_aptcache
+            docmd $APTCACHE show $pkg_names | grep "Conflicts:"
             return
         fi
 
@@ -4064,7 +4167,8 @@ case $PMTYPE in
             return
         else
             EXTRA_SHOWDOCMD=' | grep "Conflicts:"'
-            docmd apt-cache show $pkg_names | grep "Conflicts:"
+            set_aptcache
+            docmd $APTCACHE show $pkg_names | grep "Conflicts:"
             return
         fi
         ;;
@@ -4353,7 +4457,7 @@ epm_dedup()
 {
 case $PMTYPE in
     dnf-rpm|dnf5-rpm)
-        sudocmd $DNFCMD $(subst_option non_interactive -y) $(subst_option dryrun --assumeno) remove --duplicates
+        sudocmd_dnf $(subst_option non_interactive -y) remove --duplicates
         return
         ;;
 esac
@@ -5076,7 +5180,7 @@ __epm_downgrade_dnf()
 epm_downgrade()
 {
     if [ -n "$exclude" ] ; then
-        __epm_exclude_apply
+        __epm_exclude_apply || return 1
     fi
 
     __epm_downgrade_do "$@"
@@ -5243,9 +5347,8 @@ __use_url_install()
         #urpm-rpm)
         #    pkg_names="$pkg_names $pkg_urls"
         #    ;;
-        pacman)
-            true
-            ;;
+        # pacman: download via eget (IPFS support), pacman -U <URL> downloads .sig
+        # and requires the vendor key (SigLevel = Required for remote files)
         yum-rpm|dnf-rpm|dnf5-rpm)
             true
             ;;
@@ -5574,12 +5677,13 @@ __epm_korinf_site_mask() {
     # set arch for Korinf compatibility
     [ "$SYSTEMARCH" = "x86_64" ] && archprefix="x86_64/"
     local URL="$EPM_KORINF_REPO_URL/$archprefix$DISTRNAME/$DISTRVERSION"
-    if ! eget --check-url "$URL" ; then
+    if ! docmd eget --check-url "$URL" ; then
         tURL="$EPM_KORINF_REPO_URL/$archprefix$BASEDISTRNAME/$DISTRREPONAME"
         info "Can't access to $URL, trying get by base distro name ..."
         docmd eget --check-url "$tURL" && URL="$tURL"
     fi
-    eget --list --latest "$URL/$MASK*.$PKGFORMAT"
+    # do not hang forever on a stalled connection
+    docmd eget --timeout 20 --read-timeout 60 --list --latest "$URL/$MASK*.$PKGFORMAT"
 }
 
 __epm_korinf_list() {
@@ -5925,6 +6029,7 @@ Examples:
 epm_full_upgrade()
 {
     local orig_args="$*"
+    local epm_version_before epm_version_after
 
     while [ -n "$1" ] ; do
         case "$1" in
@@ -5987,7 +6092,7 @@ confirm_action()
         if [ "$BASEDISTRNAME" = "alt" ] && epm status --original eepm ; then
             info "Checking for new eepm package in the repo..."
             epm_version_before=$(epmq eepm 2>/dev/null)
-            docmd epm $dryrun install eepm &>/dev/null
+            docmd epm $dryrun install eepm
             epm_version_after=$(epmq eepm 2>/dev/null)
             if [ "$epm_version_before" != "$epm_version_after" ] ; then
                 info "An update for epm has been found, restarting epm full-upgrade..."
@@ -5998,10 +6103,15 @@ confirm_action()
             fi
         else
             if __check_for_epm_version ; then
+                epm_version_before=$(epm --short --version 2>/dev/null)
                 docmd epm ei || fatal "Failed to update epm"
-                info "An update for epm has been installed, restarting epm full-upgrade..."
-                exec $PROGDIR/$PROGNAME full-upgrade $orig_args
-                exit 0
+                epm_version_after=$(epm --short --version 2>/dev/null)
+                if [ -n "$epm_version_after" ] && [ "$epm_version_before" != "$epm_version_after" ] ; then
+                    info "An update for epm has been installed, restarting epm full-upgrade..."
+                    exec $PROGDIR/$PROGNAME full-upgrade $orig_args
+                    exit 0
+                fi
+                info "epm update did not change the installed version ($epm_version_before); continuing full-upgrade."
             fi
         fi
     fi
@@ -6026,11 +6136,8 @@ confirm_action()
     confirm_action "Upgrade packages installed via epm play? [Y/n]" || full_upgrade_no_epm_play=1
     if [ -z "$full_upgrade_no_epm_play" ] ; then
         [ -n "$quiet" ] || echo
-        if [ -n "$force" ] ; then
-            docmd epm $dryrun play $ipfs --force #|| fatal "updating of applications installed via epm play is failed."
-        else
-            docmd epm $dryrun play $ipfs --update all #|| fatal "updating of applications installed via epm play is failed."
-        fi
+        # --force is passed to epm play via EPM_OPTIONS
+        docmd epm $dryrun play $ipfs --update all #|| fatal "updating of applications installed via epm play is failed."
     fi
 
 
@@ -6326,7 +6433,8 @@ case $PMTYPE in
         fi
         [ -z "$pkg_names" ] && return
         is_installed $pkg_names && docmd dpkg -p $pkg_names && return
-        docmd apt-cache show $pkg_names
+        set_aptcache
+        docmd $APTCACHE show $pkg_names
         ;;
     apm-rpm)
         if [ -n "$direct" ] ; then
@@ -6346,7 +6454,8 @@ case $PMTYPE in
         case $PMTYPE in
             apt-rpm)
                 local APTCACHEOUT
-            APTCACHEOUT="$(docmd apt-cache show $pkg_names)" || return
+            set_aptcache
+            APTCACHEOUT="$(docmd $APTCACHE show $pkg_names)" || return
             echo "$APTCACHEOUT" | awk 'BEGIN{desk=1}{if(/^Changelog:$/){desk=0} else if (desk==1) {print}}'
                 ;;
             packagekit)
@@ -6562,7 +6671,8 @@ epm_info_obsoletes_names()
                 docmd rpm -q --obsoletes $pkg_names
             else
                 EXTRA_SHOWDOCMD=' | grep "Obsoletes:"'
-                docmd apt-cache show $pkg_names | grep "^Obsoletes:" | sed "s|^Obsoletes:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Obsoletes:" | sed "s|^Obsoletes:||g"
             fi
             ;;
         apt-dpkg|aptitude-dpkg)
@@ -6571,7 +6681,8 @@ epm_info_obsoletes_names()
                 a='' dpkg -s $pkg_names | grep "^Replaces:" | sed "s|^Replaces:||g"
             else
                 EXTRA_SHOWDOCMD=' | grep "Replaces:"'
-                docmd apt-cache show $pkg_names | grep "^Replaces:" | sed "s|^Replaces:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Replaces:" | sed "s|^Replaces:||g"
             fi
             ;;
         dnf-rpm|dnf5-rpm)
@@ -6641,7 +6752,8 @@ epm_info_recommends_names()
                 docmd rpm -q --recommends $pkg_names
             else
                 EXTRA_SHOWDOCMD=' | grep "Recommends:"'
-                docmd apt-cache show $pkg_names | grep "^Recommends:" | sed "s|^Recommends:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Recommends:" | sed "s|^Recommends:||g"
             fi
             ;;
         apt-dpkg|aptitude-dpkg)
@@ -6650,7 +6762,8 @@ epm_info_recommends_names()
                 a='' dpkg -s $pkg_names | grep "^Recommends:" | sed "s|^Recommends:||g"
             else
                 EXTRA_SHOWDOCMD=' | grep "Recommends:"'
-                docmd apt-cache show $pkg_names | grep "^Recommends:" | sed "s|^Recommends:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Recommends:" | sed "s|^Recommends:||g"
             fi
             ;;
         dnf-rpm|dnf5-rpm)
@@ -6720,7 +6833,8 @@ epm_info_suggests_names()
                 docmd rpm -q --suggests $pkg_names
             else
                 EXTRA_SHOWDOCMD=' | grep "Suggests:"'
-                docmd apt-cache show $pkg_names | grep "^Suggests:" | sed "s|^Suggests:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Suggests:" | sed "s|^Suggests:||g"
             fi
             ;;
         apt-dpkg|aptitude-dpkg)
@@ -6729,7 +6843,8 @@ epm_info_suggests_names()
                 a='' dpkg -s $pkg_names | grep "^Suggests:" | sed "s|^Suggests:||g"
             else
                 EXTRA_SHOWDOCMD=' | grep "Suggests:"'
-                docmd apt-cache show $pkg_names | grep "^Suggests:" | sed "s|^Suggests:||g"
+                set_aptcache
+                docmd $APTCACHE show $pkg_names | grep "^Suggests:" | sed "s|^Suggests:||g"
             fi
             ;;
         dnf-rpm|dnf5-rpm)
@@ -6948,10 +7063,10 @@ epm_install_names()
             sudocmd aura -A $force $nodeps $@
             return ;;
         yum-rpm)
-            sudocmd yum $YUMOPTIONS install $(echo "$*" | exp_with_arch_suffix)
+            sudocmd yum $YUMOPTIONS install $(echo "$*" | exp_with_rpm_version | exp_with_arch_suffix)
             return ;;
         dnf-rpm|dnf5-rpm)
-            sudocmd $DNFCMD $__EPM_DNF_REPO_OPTIONS install $YUMOPTIONS $(echo "$*" | exp_with_arch_suffix)
+            sudocmd $DNFCMD $__EPM_DNF_REPO_OPTIONS install $YUMOPTIONS $(echo "$*" | exp_with_rpm_version | exp_with_arch_suffix)
             return ;;
         snappy)
             sudocmd snappy install $@
@@ -7050,10 +7165,10 @@ epm_ni_install_names()
             sudocmd env ACCEPT_EULA=y DEBIAN_FRONTEND=noninteractive aptitude -y install $@
             return ;;
         yum-rpm)
-            sudocmd yum -y $YUMOPTIONS install $(echo "$*" | exp_with_arch_suffix)
+            sudocmd yum -y $YUMOPTIONS install $(echo "$*" | exp_with_rpm_version | exp_with_arch_suffix)
             return ;;
         dnf-rpm|dnf5-rpm)
-            sudocmd $DNFCMD $__EPM_DNF_REPO_OPTIONS install -y $(subst_option noremove '' --allowerasing) $YUMOPTIONS $(echo "$*" | exp_with_arch_suffix)
+            sudocmd $DNFCMD $__EPM_DNF_REPO_OPTIONS install -y $(subst_option noremove '' --allowerasing) $YUMOPTIONS $(echo "$*" | exp_with_rpm_version | exp_with_arch_suffix)
             return ;;
         urpm-rpm)
             sudocmd urpmi --auto $URPMOPTIONS $@
@@ -7511,14 +7626,6 @@ epm_install_files_alt()
     sudocmd rpm -Uvh $replacepkgs $(subst_option dryrun --test) $force $noscripts $nodeps $files && save_installed_packages $files
 }
 
-get_current_kernel_flavour()
-{
-    rrel=$(uname -r)
-    rflv=${rrel#*-}
-    rflv=${rflv%-*}
-    echo "$rflv"
-}
-
 __epm_alt_kernel_module_flavour()
 {
     local n="${1#kernel-modules-}" f
@@ -7529,7 +7636,7 @@ __epm_alt_kernel_module_flavour()
             return
         fi
     done
-    echo "$n $(get_current_kernel_flavour)"
+    echo "$n $(__ak_flavour_from_release "$(__ak_uname_r)")"
 }
 
 epm_install_alt_kernel_module()
@@ -7623,10 +7730,12 @@ prepare_task_packages()
     #   installlist             — final list of packages to install
     #   requested_task_packages — packages explicitly requested from a task
     #   unique_tasks            — unique task names from args
+    #   plain_packages          — package names given without a task (from the repos)
 
     installlist=""
     requested_task_packages=""
     unique_tasks=""
+    plain_packages=""
     local seen_tasks=""
     local task_packages=""
 
@@ -7635,7 +7744,10 @@ prepare_task_packages()
         local task="$(get_tasknumber_from_arg "$arg")"
         local pkg="$(get_pkgname_from_taskarg "$arg")"
 
-        [ -n "$task" ] || continue
+        if [ -z "$task" ] ; then
+            plain_packages="$plain_packages $arg"
+            continue
+        fi
 
         # Fetch task packages once per unique task
         if ! echo " $seen_tasks " | grep -q " $task "; then
@@ -7674,8 +7786,67 @@ __epm_download_alt_task_files()
 
 __epm_install_alt_task_files()
 {
+    local names="$1" f task_names=''
     __epm_download_alt_task_files "$@"
-    epm_install_files $task_files
+    epm_install_files $task_files || return
+    # install packages missed in the task(s) (f.i., plain names from the repos) by names
+    for f in $task_files ; do
+        task_names="$task_names $(epm print name for package "$f")"
+    done
+    names="$(estrlist exclude "$task_names" "$names")"
+    [ -z "$names" ] || epm_install_names $names
+}
+
+__epm_alt_task_drop_devel()
+{
+    estrlist reg_exclude ".*-devel .*-devel-static .*-checkinstall .*-debuginfo" "$1"
+}
+
+__epm_alt_task_drop_i586_dups()
+{
+    local i res=''
+    for i in $1 ; do
+        case "$i" in
+            i586-*)
+                estrlist contains "${i#i586-}" "$1" && continue
+                ;;
+        esac
+        res="$res $i"
+    done
+    echo $res
+}
+
+__epm_install_alt_task_list()
+{
+    local installlist="$1" res
+    shift
+
+    # print commands only: don't update indexes or download/install packages
+    if [ -n "$show_command_only" ] ; then
+        local task
+        for task in "$@" ; do
+            echo "epm repo add $task"
+        done
+        echo "epm update"
+        epm_print_install_names_command $installlist
+        return
+    fi
+
+    if [ "$PMTYPE" != "apt-rpm" ] ; then
+        # dnf without APT-RPM repos support: install task packages as files
+        if ! __alt_dnf_supports_aptrpm ; then
+            __epm_install_alt_task_files "$installlist" "$@"
+            return
+        fi
+        __use_tmp_dnf_for_tasks "$@" || return 1
+        (pkg_names="$installlist" epm_install)
+        res=$?
+        __EPM_DNF_REPO_OPTIONS=''
+        return $res
+    fi
+
+    __use_tmp_apt_for_tasks "$@" || return 1
+    (pkg_names="$installlist" epm_install)
 }
 
 epm_install_alt_tasks()
@@ -7685,21 +7856,20 @@ epm_install_alt_tasks()
 
     [ -n "$verbose" ] && info "Packages from task(s): $installlist"
 
+    # skip i586- packages duplicating 64 bit ones on install
+    installlist="$(__epm_alt_task_drop_i586_dups "$installlist")"
+
     if [ -n "$full" ] ; then
         installlist="$(estrlist reg_exclude ".*-checkinstall .*-debuginfo" "$installlist")"
     else
-        # hack: drop -devel packages to avoid package provided by multiple packages
-        installlist="$(estrlist reg_exclude ".*-devel .*-devel-static .*-checkinstall .*-debuginfo" "$installlist")"
-        # Keep packages explicitly requested as task/PACKAGE.  In particular,
-        # a task may be used to install a -devel subpackage.
-        installlist="$(estrlist union "$installlist $requested_task_packages")"
+        installlist="$(__epm_alt_task_drop_devel "$installlist")"
     fi
+    # Keep packages explicitly requested as task/PACKAGE.  In particular,
+    # a task may be used to install a -devel or i586- subpackage.
+    installlist="$(estrlist union "$installlist $requested_task_packages")"
 
-    # TODO: need we this option?
-    #if [ -z "$force" ] ; then
-    #    # skip i586- on install
-    installlist="$(estrlist reg_exclude "i586-.*" "$installlist")"
-    #fi
+    # plain package names (without a task) are installed from the repos as is
+    installlist="$(estrlist union "$installlist $plain_packages")"
 
     [ -n "$verbose" ] && info "Packages to install: $installlist"
 
@@ -7708,25 +7878,7 @@ epm_install_alt_tasks()
         return 22
     fi
 
-    if [ "$PMTYPE" != "apt-rpm" ] ; then
-        # dnf reads APT-RPM repos: install from the task repos with dependencies from the system repos
-        if __alt_dnf_supports_aptrpm ; then
-            local res
-            __use_tmp_dnf_for_tasks $unique_tasks || return 1
-            (pkg_names="$installlist" epm_install)
-            res=$?
-            __EPM_DNF_REPO_OPTIONS=''
-            return $res
-        fi
-        __epm_install_alt_task_files "$installlist" $unique_tasks
-        return
-    fi
-
-    local res
-    __use_tmp_apt_for_tasks $unique_tasks || return 1
-    (pkg_names="$installlist" epm_install)
-    res=$?
-    return $res
+    __epm_install_alt_task_list "$installlist" $unique_tasks
 }
 
 # File bin/epm-install-apt-dpkg:
@@ -7752,6 +7904,7 @@ epm_install_files_apt_dpkg()
         return
     fi
 
+    [ -n "$noscripts" ] && warning 'Option --noscripts is not supported for deb packages (dpkg has no such option), package scripts will be run.'
 
     # TODO: if dpkg can't install due missed deps, trying with apt (as for now, --refuse-depends, --refuse-breaks don't help me)
 
@@ -7917,6 +8070,11 @@ epm_installed()
             ;;
         --real)             # HELPOPT: check if real (non-virtual) package is installed
             is_installed_real "$pkg_names"
+            return
+            ;;
+        --resolve)          # HELPOPT: print installed package names for package names, virtual names or files
+            [ -n "$pkg_filenames" ] || fatal "Package name is missed"
+            resolve_installed_packages $pkg_filenames
             return
             ;;
     esac
@@ -8367,18 +8525,25 @@ esac
 
     warmup_bases
 
-    update_repo_if_needed
-
-    info "Updating system kernel to the latest version..."
+    # change default kernel only, without update
+    case " $* " in
+        *" --set-default "*)
+            ;;
+        *)
+            update_repo_if_needed
+            info "Updating system kernel to the latest version..."
+            ;;
+    esac
 
     case $BASEDISTRNAME in
     "alt")
         # list kernels even without installed ones
+        # install the explicitly requested kernel (epm install kernel-image-6.12)
         case " $* " in
-            *" -l "*|*" --list "*|*" -h "*|*" --help "*)
+            *" -l "*|*" --list "*|*" -h "*|*" --help "*|*" -t "*|*" --type "*|*" -r "*|*" --release "*)
                 ;;
             *)
-                if ! a='' rpm -qa 'kernel-image-*' 2>/dev/null | grep -q . ; then
+                if ! __alt_has_installed_kernels ; then
                     info "No installed kernel packages, skipping update"
                     return
                 fi
@@ -8579,10 +8744,11 @@ esac
 case $PMTYPE in
     apt-*)
         # TODO: use apt list
+        set_aptcache
         if [ -n "$short" ] ; then
-            docmd apt-cache search . | sed -e "s| .*||g"
+            docmd $APTCACHE search . | sed -e "s| .*||g"
         else
-            docmd apt-cache search .
+            docmd $APTCACHE search .
         fi
         ;;
     apm-rpm)
@@ -8923,14 +9089,6 @@ fi
 
 # File bin/epm-mark:
 
-__epm_mark_resolve()
-{
-    local i pkg
-    for i in "$@" ; do
-        pkg="$(epm query --short "$i" 2>/dev/null)" || { warning "Package '$i' is not installed" ; continue ; }
-        echo "$pkg"
-    done
-}
 
 __alt_mark_hold_package()
 {
@@ -8947,33 +9105,39 @@ __alt_test_glob()
 __alt_mark_hold()
 {
     # TODO: do more long checking via apt
-    local pkg
+    local pkg pkglist names=''
     local i
     __alt_test_glob "$*"
     for i in "$@" ; do
         if is_wildcard "$i" ; then
-            local pkglist
             pkglist="$(epm qp --short "^$i")" || continue
             for pkg in $pkglist ; do
-                __alt_mark_hold_package $pkg
+                __alt_mark_hold_package $pkg || return 1
             done
-            return
-        else
-            pkg="$(epm query --short "$i")" || continue
+            continue
         fi
-        __alt_mark_hold_package $pkg
+        names="$names $i"
+    done
+    [ -n "$names" ] || return 0
+    pkglist="$(resolve_installed_packages $names)" || return 1
+    for pkg in $pkglist ; do
+        __alt_mark_hold_package $pkg || return 1
     done
 }
 
 __alt_mark_unhold()
 {
     # TODO: do more long checking via apt
-    local pkg
+    local pkg pkglist
     local i
     __alt_test_glob "$*"
     for i in "$@" ; do
-        pkg="$(epm query --short "$i")" || pkg="$i"
-        sudocmd rm -fv /etc/apt/apt.conf.d/hold-$pkg.conf
+        # unhold all providers of a virtual name, or the name itself for removed packages
+        pkglist="$(__get_installed_packages "$i")"
+        [ -n "$pkglist" ] || pkglist="$i"
+        for pkg in $pkglist ; do
+            sudocmd rm -fv /etc/apt/apt.conf.d/hold-$pkg.conf
+        done
     done
 }
 
@@ -9014,7 +9178,7 @@ case "$BASEDISTRNAME:$PMTYPE" in
 esac
 
 local resolved
-resolved="$(__epm_mark_resolve "$@")" || return 1
+resolved="$(resolve_installed_packages "$@")" || return 1
 [ -n "$resolved" ] || return 1
 set -- $resolved
 
@@ -9054,7 +9218,7 @@ case "$BASEDISTRNAME:$PMTYPE" in
 esac
 
 local resolved
-resolved="$(__epm_mark_resolve "$@")" || return 1
+resolved="$(resolve_installed_packages "$@")" || return 1
 [ -n "$resolved" ] || return 1
 set -- $resolved
 
@@ -9144,7 +9308,7 @@ epm_mark_auto()
 {
 
 local resolved
-resolved="$(__epm_mark_resolve "$@")" || return 1
+resolved="$(resolve_installed_packages "$@")" || return 1
 [ -n "$resolved" ] || return 1
 set -- $resolved
 
@@ -9183,7 +9347,7 @@ epm_mark_manual()
 {
 
 local resolved
-resolved="$(__epm_mark_resolve "$@")" || return 1
+resolved="$(resolve_installed_packages "$@")" || return 1
 [ -n "$resolved" ] || return 1
 set -- $resolved
 
@@ -9222,7 +9386,7 @@ epm_mark_weak()
 {
 
 local resolved
-resolved="$(__epm_mark_resolve "$@")" || return 1
+resolved="$(resolve_installed_packages "$@")" || return 1
 [ -n "$resolved" ] || return 1
 set -- $resolved
 
@@ -9316,20 +9480,25 @@ __epm_exclude_apply()
 {
     [ -n "$exclude" ] || return 0
     __epm_exclude_holdlist=""
+    # Save the handler before applying holds, including a possible partial failure.
+    __epm_exclude_prev_handler="$(trap -p EXIT | sed -n "s/^trap -- '\(.*\)' EXIT$/\1/p")"
     local i
     for i in $exclude ; do
         if epm_mark_checkhold "$i" ; then
             info "Package $i is already on hold, skipping"
         else
             info "Putting package $i on hold ..."
-            ( epm_mark_hold "$i" )
+            if ! ( epm_mark_hold "$i" ) ; then
+                warning "Can't put excluded package $i on hold; transaction cancelled"
+                __epm_exclude_restore
+                return 1
+            fi
             __epm_exclude_holdlist="$__epm_exclude_holdlist $i"
         fi
     done
     __epm_exclude_holdlist="$(strip_spaces "$__epm_exclude_holdlist")"
     [ -n "$__epm_exclude_holdlist" ] || return 0
-    # chain EXIT trap: save previous handler
-    __epm_exclude_prev_handler="$(trap -p EXIT | sed -n "s/^trap -- '\(.*\)' EXIT$/\1/p")"
+    # Chain the previous EXIT handler.
     trap '__epm_exclude_restore; '"$__epm_exclude_prev_handler" EXIT
     trap '__epm_exclude_restore; exit 1' INT TERM
 }
@@ -10114,6 +10283,24 @@ __get_all_rpm_repacked_packages()
     a= rpmquery --queryformat "$FORMAT" -a | grep "EPM <support@e"
 }
 
+__get_rpm_skiprepack_packages()
+{
+    local pkg line
+    FORMAT="%{Name} %{Version} %{Packager}\n"
+    grep -l "^SKIPREPACK=" $psdir/*.sh 2>/dev/null | xargs -r grep -ohP "^PKGNAME=[\"']*\K[^\"' ]+" | LC_ALL=C sort -u | while read -r pkg ; do
+        line="$(a= rpmquery --queryformat "$FORMAT" "$pkg" 2>/dev/null)" || continue
+        # skip the package installed from the distro repo
+        epm status --thirdparty "$pkg" </dev/null >/dev/null 2>&1 || continue
+        echo "$line"
+    done
+}
+
+__get_all_rpm_play_packages()
+{
+    __get_all_rpm_repacked_packages
+    __get_rpm_skiprepack_packages
+}
+
 __filter_by_repacked_rpm_packages()
 {
     local i
@@ -10155,9 +10342,8 @@ __get_installed_table()
     remove_on_exit $pkglist
 
     if [ "$PKGFORMAT" = "rpm" ] ; then
-        # fast hack to get all repacked packages
-        # it misses all thirdparty packages installed as is
-        __get_all_rpm_repacked_packages | LC_ALL=C sort -u >$pkglist
+        # repacked packages (fast, by Packager) and vendor packages of SKIPREPACK apps
+        __get_all_rpm_play_packages | LC_ALL=C sort -u >$pkglist
         __list_app_packages_table $pkglist | LC_ALL=C sort -u >$tapt
         __filter_by_repacked_rpm_packages $tapt $pkglist
     else
@@ -10273,6 +10459,7 @@ __epm_play_update()
         echo
         info 'Updating $i ...'
             if ! __is_app_installed "$i" ; then
+                info 'Skipping $i: it is not installed via epm play'
                 continue
             fi
             local pkgname="$(__get_app_package "$i")"
@@ -10298,6 +10485,13 @@ __epm_play_install_one()
     shift
 
     if has_play_script "$prescription" ; then
+        if [ -n "$print_url" ] ; then
+            local result=0
+            __epm_play_run "$prescription" --run "$@" || result=$?
+            [ "$result" != 78 ] || echog '--print-url is not supported for $prescription.' >&2
+            return "$result"
+        fi
+
         #__is_app_installed "$prescription" && info "$$prescription is already installed (use --remove to remove)" && exit 1
         __epm_play_run "$prescription" --run "$@" && __save_installed_app "$prescription" || fatal "There was some error during install the application."
     else
@@ -10315,6 +10509,10 @@ __epm_play_install_one()
                 return $?
             fi
             return 1
+        fi
+        if [ -n "$print_url" ] ; then
+            echog '--print-url is not supported for $prescription.' >&2
+            return 78
         fi
         __epm_play_run "$prescription" --run "$@" || fatal "There was some error during run $prescription script."
     fi
@@ -10345,10 +10543,10 @@ __get_installed_table_with_versions()
     remove_on_exit $pkglist
 
     if [ "$PKGFORMAT" = "rpm" ] ; then
-        # pkglist: pkg version EPM <support@...>
-        __get_all_rpm_repacked_packages | LC_ALL=C sort -u >$pkglist
+        # pkglist: pkg version packager
+        __get_all_rpm_play_packages | LC_ALL=C sort -u >$pkglist
         __list_app_packages_table $pkglist | LC_ALL=C sort -u >$tapt
-        # join gives: pkg app version EPM <support@...>
+        # join gives: pkg app version packager
         LC_ALL=C join -11 -21 $tapt $pkglist | uniq | awk '{print $1, $2, $3}'
     else
         local verlist
@@ -10501,8 +10699,9 @@ __epm_play_install()
        return $RES
    fi
 
-
-   update_repo_if_needed
+   if [ -z "$print_url" ] ; then
+       update_repo_if_needed
+   fi
 
    # get all options
    options=''
@@ -10620,10 +10819,28 @@ if [ -z "$1" ] ; then
     exit
 fi
 
-[ "$ipfs" = "--ipfs" ] && __epm_play_initialize_ipfs
+local print_url=''
+for opt in "$@" ; do
+    if [ "$opt" = "--print-url" ] ; then
+        print_url=1
+        export EPM_OPTIONS="$EPM_OPTIONS --print-url"
+        break
+    fi
+done
+
+[ -z "$print_url" ] && [ "$ipfs" = "--ipfs" ] && __epm_play_initialize_ipfs
 
 
 while [ -n "$1" ] ; do
+if [ -n "$print_url" ] ; then
+    case "$1" in
+        --ipfs|--remove|--update|--upgrade)
+            local option="$1"
+            echog 'Cannot combine --print-url with $option.' >&2
+            return 1
+            ;;
+    esac
+fi
 case "$1" in
     -h|--help)
         epm_play_help
@@ -10676,7 +10893,7 @@ case "$1" in
         if [ "$1" = "all" ] ; then
             shift
             info "Checking for available updates ..."
-            list="$(short=1 __list_available_updates)"
+            list="$(short=1 __list_available_updates)" || fatal "Can't check for application updates"
             if [ -z "$list" ] ; then
                 info "All installed applications are up to date."
                 exit
@@ -10758,7 +10975,6 @@ case "$1" in
         ;;
     --print-url)
         shift
-        export EPM_OPTIONS="$EPM_OPTIONS --print-url"
         ;;
     -*)
         opt="$1"
@@ -10885,20 +11101,23 @@ __epm_play_suggest_similar_apps()
     local arch="$SYSTEMARCH"
     local count="${suggest_count:-7}"
 
-    # need fzf for fuzzy search
-    is_command fzf || return 1
-
     local list
     list="$(__get_fast_short_list_app $arch)"
     [ -z "$list" ] && return 1
 
-    [ -n "$verbose" ] && showcmd fzf -i -f "$app"
     local similar
-    similar="$(echo "$list" | fzf -i -f "$app" 2>/dev/null | head -$count)"
+    if is_command fzf ; then
+        [ -n "$verbose" ] && showcmd fzf -i -f "$app" >&2
+        similar="$(echo "$list" | fzf -i -f "$app" 2>/dev/null | head -$count)"
+    else
+        # fallback: plain substring match (we are called inside $(), so print the hint to stderr)
+        echog 'Install fzf package for interactive selection and suggestions.' >&2
+        similar="$(echo "$list" | grep -i -F -- "$app" | head -$count)"
+    fi
     [ -z "$similar" ] && return 1
 
     # Interactive selection if enabled (via config or --interactive flag)
-    if [ -n "$suggest_interactive$interactive" ] && inputisatty ; then
+    if [ -n "$suggest_interactive$interactive" ] && is_command fzf && inputisatty ; then
         local selected
         selected="$(echo "$similar" | fzf --prompt="$(eval_gettext "Select app"): " --height=10 --reverse)"
         if [ -n "$selected" ] ; then
@@ -10989,7 +11208,8 @@ pkg_names=$(__epm_get_hilevel_name $pkg_names)
 case $PMTYPE in
     apt-*)
         # FIXME: returns TRUE ever on missed package
-        docmd apt-cache policy $pkg_names
+        set_aptcache
+        docmd $APTCACHE policy $pkg_names
         return
         ;;
 esac
@@ -11100,7 +11320,17 @@ rpm_query_package_format_field()
     if is_pkgfile "$1" ; then
         INSTALLED="-p"
     fi
-    a= rpmquery $INSTALLED --queryformat "$FORMAT" "$@"
+    local out res
+    out="$(a= rpmquery $INSTALLED --queryformat "$FORMAT" "$@")"
+    res=$?
+    if [ "$res" = "0" ] ; then
+        echo "$out"
+        return
+    fi
+    [ -n "$out" ] || return $res
+    # rpm prints 'package NAME is not installed' to stdout for missing packages
+    echo "$out" | grep -v -e "^package .* is not installed$" -e "^пакет .* не установлен$"
+    return $res
 }
 
 rpm_query_package_field()
@@ -11241,13 +11471,15 @@ print_pkg_name()
 
 print_binpkgfilelist()
 {
-    local PKGDIR=$1
-    local PKGNAME=$(basename $2)
-    find "$PKGDIR" ! -name '*\.src\.rpm' -name '*\.rpm' -execdir \
-        rpmquery -p --qf='%{sourcerpm}\t%{name}-%{version}-%{release}.%{arch}.rpm\n' "{}" \; \
-        | grep "^$PKGNAME[[:space:]].*" \
-        | cut -f2 \
-        | xargs -n1 -I "{}" echo -n "$PKGDIR/{} "
+    local PKGDIR="$1"
+    local PKGNAME="$(basename "$2")"
+    local f
+    # use real file names: the name built from NVRA misses disttag (ROSA: -alt1rosa-rosa2021.1)
+    find "$PKGDIR" ! -name '*.src.rpm' -name '*.rpm' | while read -r f ; do
+        if [ "$(a= rpmquery -p --qf='%{sourcerpm}' "$f" 2>/dev/null)" = "$PKGNAME" ] ; then
+            printf '%s ' "$f"
+        fi
+    done
 }
 
 
@@ -11635,7 +11867,7 @@ epm_provides_files()
             local soname
             soname="$(LC_ALL=C a="" readelf -d "$pkg_files" 2>/dev/null | grep "(SONAME)" | sed -e 's|.*\[\(.*\)\]|\1|')"
             if [ -n "$soname" ] ; then
-                if file -L "$pkg_files" | grep -q " ELF 64-bit " ; then
+                if [ "$(get_elf_class "$pkg_files")" = "64" ] ; then
                     echo "$soname()(64bit)"
                 else
                     echo "$soname"
@@ -11666,10 +11898,11 @@ case $PMTYPE in
             CMD="rpm -q --provides"
         else
             EXTRA_SHOWDOCMD=' | grep "Provides:"'
+            set_aptcache
             if [ -n "$short" ] ; then
-                docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||' -e 's| .*||'
+                docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||' -e 's| .*||'
             else
-                docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||'
+                docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' -e 's|Provides: ||'
             fi
             return
         fi
@@ -11728,7 +11961,8 @@ case $PMTYPE in
             return
         else
             EXTRA_SHOWDOCMD=' | grep "Provides:"'
-            docmd apt-cache show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' | grep -v "^Provides:"
+            set_aptcache
+            docmd $APTCACHE show $pkg_names | grep "Provides:" | sed -e 's|, |\n|g' | grep -v "^Provides:"
             return
         fi
         ;;
@@ -12100,23 +12334,59 @@ is_installed_virtual()
 }
 
 
+__get_installed_packages()
+{
+    case "$1" in
+        /*)
+            (quiet=1 get_file_owner_packages "$1") 2>/dev/null
+            return
+            ;;
+    esac
+    if is_installed_real "$1" ; then
+        (quiet=1 __epm_query_shortname "$1") 2>/dev/null | uniq
+        return
+    fi
+    (quiet=1 short=1 __epm_whatprovides_installed "$1") 2>/dev/null | sort -u
+}
+
 resolve_virtual_packages()
 {
-    local i
+    local i providers
     for i in "$@" ; do
-        if ! is_installed_virtual "$i" ; then
+        if is_installed_real "$i" ; then
             echo "$i"
             continue
         fi
-        local providers
-        providers="$(short=1 __epm_whatprovides_installed "$i" 2>/dev/null)"
-        if [ "$(echo "$providers" | wc -l)" = "1" ] ; then
+        providers="$(__get_installed_packages "$i")"
+        if [ -n "$providers" ] && [ "$(echo "$providers" | wc -l)" = "1" ] ; then
             info 'Resolved virtual package $i to $providers'
             echo "$providers"
         else
             echo "$i"
         fi
     done
+}
+
+resolve_installed_packages()
+{
+    local i pkgs providers res=0
+    for i in "$@" ; do
+        pkgs="$(__get_installed_packages "$i")"
+        if [ -z "$pkgs" ] ; then
+            case "$i" in
+                /*) warning 'File $i does not belong to any installed package' ;;
+                *) warning 'Package $i is not installed' ;;
+            esac
+            res=1
+            continue
+        fi
+        if [ "$(echo "$pkgs" | wc -l)" -gt 1 ] ; then
+            providers="$(echo "$pkgs" | xargs)"
+            confirm_info '$i is provided by several installed packages: $providers. All of them will be used.' || return
+        fi
+        echo "$pkgs"
+    done
+    return $res
 }
 
 filter_pkgnames_to_short()
@@ -12169,6 +12439,20 @@ __abs_filename()
     echo "$1"
 }
 
+__usrmerge_path()
+{
+    echo "$(realpath "$(dirname "$1")")/$(basename "$1")"
+}
+
+__do_query_file_owner()
+{
+    if [ -n "$short" ] ; then
+        __do_short_query "$1"
+    else
+        __do_query "$1"
+    fi
+}
+
 __do_query_real_file()
 {
     local TOFILE
@@ -12182,12 +12466,7 @@ __do_query_real_file()
         if [ "$TOFILE" = "$file" ] ; then
             fatal 'File $TOFILE is missing in $PATH'
         else
-            # work against usrmerge
-            local t="$(realpath "$(dirname "$TOFILE")")/$(basename "$TOFILE")" #"
-            if [ "$TOFILE" != "$t" ] ; then
-                #info " > $TOFILE is placed as $t"
-                TOFILE="$t"
-            fi
+            TOFILE="$(__usrmerge_path "$TOFILE")"
             info ' > $file is placed as $TOFILE'
         fi
     fi
@@ -12195,12 +12474,18 @@ __do_query_real_file()
     [ -n "$TOFILE" ] || return
 
     local RES
-    if [ -n "$short" ] ; then
-        __do_short_query "$TOFILE"
-        RES=$?
-    else
-        __do_query "$TOFILE"
-        RES=$?
+    __do_query_file_owner "$TOFILE"
+    RES=$?
+
+    # dpkg knows only /usr/bin/bash, not /bin/bash
+    if [ "$RES" != "0" ] ; then
+        local t="$(__usrmerge_path "$TOFILE")"
+        if [ "$t" != "$TOFILE" ] ; then
+            info ' > $TOFILE is placed as $t'
+            TOFILE="$t"
+            __do_query_file_owner "$TOFILE"
+            RES=$?
+        fi
     fi
 
     # get value of symbolic link
@@ -12234,13 +12519,22 @@ dpkg_print_name_version()
 }
 
 
+__dpkg_file_owners()
+{
+    local out
+    out="$(a='' dpkg -S "$1")" || return
+    echo "$out" | grep -v "^diversion by" | sed -e "s|: /.*||" | tr ',' '\n' | sed -e "s|^ *||" -e "s|:.*||"
+}
+
 __do_query()
 {
     local CMD
     case $PMTYPE in
         *-dpkg)
             showcmd dpkg -S "$1"
-            dpkg_print_name_version "$(a='' dpkg -S "$1" | grep -v "^diversion by" | sed -e "s|:.*||")"
+            local owners
+            owners="$(__dpkg_file_owners "$1")" || return
+            dpkg_print_name_version $owners
             return ;;
         *-rpm)
             CMD="rpm -qf"
@@ -12297,8 +12591,9 @@ __do_short_query()
         *-rpm)
             CMD="rpm -qf --queryformat %{NAME}\n"
             ;;
-        apt-dpkg)
-            docmd dpkg -S "$1" | sed -e "s|:.*||"
+        *-dpkg)
+            showcmd dpkg -S "$1"
+            __dpkg_file_owners "$1"
             return ;;
         NOemerge)
             assure_exists equery
@@ -12320,6 +12615,22 @@ __do_short_query()
     docmd $CMD $@
 }
 
+
+get_file_owner_packages()
+{
+    local file="$1" owners t
+    owners="$(short=1 __do_short_query "$file" 2>/dev/null)"
+    if [ -z "$owners" ] ; then
+        t="$(__usrmerge_path "$file")"
+        [ "$t" = "$file" ] || owners="$(short=1 __do_short_query "$t" 2>/dev/null)"
+    fi
+    if [ -z "$owners" ] && [ -L "$file" ] ; then
+        t="$(readlink -f -- "$file")"
+        [ -e "$t" ] && owners="$(short=1 __do_short_query "$t" 2>/dev/null)"
+    fi
+    [ -n "$owners" ] || return
+    echo "$owners" | sort -u
+}
 
 epm_query_file()
 {
@@ -12897,13 +13208,25 @@ get_next_release()
     esac
 }
 
+__warn_about_big_fs_block()
+{
+    local bsize fstype
+    bsize="$(stat -f -c %s / 2>/dev/null)" || return
+    [ "$bsize" -gt 65536 ] 2>/dev/null || return
+    fstype="$(stat -f -c %T / 2>/dev/null)"
+    warning 'The block size of / filesystem ($fstype) is $bsize bytes: rpm overestimates required disk space (error "needs NNNMB on the / filesystem").'
+    info 'Free more space on / or run the upgrade with skipped disk space check:'
+    info '    # apt-get dist-upgrade -o RPM::Install-Options::=--ignoresize'
+}
+
 __do_upgrade()
 {
     docmd epm $non_interactive $force_yes upgrade && return
     docmd epm $non_interactive $force_yes fix
     docmd epm $non_interactive $force_yes upgrade && return
-    local cmd="$0"
-    fatal 'Check the errors and run "# $cmd" after fix.'
+    __warn_about_big_fs_block
+    # repos are switched already, release-upgrade continues from this point
+    fatal 'Check the errors and run "# epm release-upgrade $TO" after fix.'
 }
 
 __switch_alt_to_distro()
@@ -13159,8 +13482,70 @@ __switch_alt_to_distro()
     docmd epm update
 }
 
+__is_container_or_chroot()
+{
+    if is_command systemd-detect-virt ; then
+        a='' systemd-detect-virt --quiet --container && return 0
+        a='' systemd-detect-virt --quiet --chroot && return 0
+        return 1
+    fi
+    [ -f /.dockerenv ] || [ -f /run/.containerenv ] && return 0
+    grep -qa "^container=" /proc/1/environ 2>/dev/null
+}
+
+__fedora_release_upgrade()
+{
+    local RELEASEVER="$1"
+    [ -n "$RELEASEVER" ] || RELEASEVER=$(($DISTRVERSION + 1))
+
+    info "Check https://fedoraproject.org/wiki/DNF_system_upgrade for an additional info"
+    #docmd epm install epel-release yum-utils
+    sudocmd $DNFCMD $(subst_option non_interactive -y) --refresh upgrade || fatal
+    #sudocmd $DNFCMD clean all
+
+    if [ -n "$offline_upgrade" ] && __is_container_or_chroot ; then
+        fatal "Offline upgrade is not possible in a container or chroot (there is no boot), run without --offline to upgrade the running system."
+    fi
+
+    confirm_info 'Upgrade to $DISTRNAME/$RELEASEVER'
+
+    # --allowerasing is needed for replaced packages (python3-protobuf in Fedora 45, rhbz#2530520)
+    if [ -z "$offline_upgrade" ] ; then
+        sudocmd $DNFCMD distro-sync --refresh --releasever=$RELEASEVER --allowerasing $(subst_option non_interactive -y) || fatal
+        info "You can run '# epm autoorphans' to remove orphaned packages"
+        return
+    fi
+
+    # system-upgrade is built in dnf5
+    [ "$PMTYPE" = "dnf-rpm" ] && assure_exists dnf-plugin-system-upgrade
+    sudocmd $DNFCMD system-upgrade download --refresh --releasever=$RELEASEVER --allowerasing $(subst_option non_interactive -y) || fatal
+    info "You can run '# epm autoorphans' after the upgrade to remove orphaned packages"
+    local rebootcmd="$DNFCMD system-upgrade reboot"
+    [ "$PMTYPE" = "dnf5-rpm" ] && rebootcmd="$DNFCMD offline reboot"
+    # the upgrade is installed during reboot
+    if [ -z "$non_interactive" ] && confirm "Reboot now to install the upgrade? [y/N]" ; then
+        sudocmd $rebootcmd
+    else
+        info 'Run # $rebootcmd to reboot and install the upgrade'
+    fi
+}
+
 epm_release_upgrade()
 {
+    local offline_upgrade=''
+    local i args=''
+    for i in "$@" ; do
+        case "$i" in
+            --offline)
+                offline_upgrade=1
+                ;;
+            *)
+                args="$args $i"
+                ;;
+        esac
+    done
+    set -- $args
+
     assure_root
     assure_safe_run
     info "Starting upgrade/switch whole system to other release"
@@ -13334,22 +13719,7 @@ epm_release_upgrade()
             exit
         fi
 
-        info "Check https://fedoraproject.org/wiki/DNF_system_upgrade for an additional info"
-        #docmd epm install epel-release yum-utils
-        sudocmd $DNFCMD $(subst_option non_interactive -y) --refresh upgrade || fatal
-        #sudocmd $DNFCMD clean all
-        assure_exists dnf-plugin-system-upgrade
-        sudocmd $DNFCMD $(subst_option non_interactive -y) upgrade --refresh
-        local RELEASEVER="$1"
-        [ -n "$RELEASEVER" ] || RELEASEVER=$(($DISTRVERSION + 1))
-        #[ -n "$RELEASEVER" ] || fatal "Run me with new version"
-        confirm_info 'Upgrade to $DISTRNAME/$RELEASEVER'
-        sudocmd $DNFCMD system-upgrade download --refresh --releasever=$RELEASEVER
-        # TODO: from docs:
-        # dnf system-upgrade reboot
-        # FIXME: download all packages again
-        sudocmd $DNFCMD distro-sync --releasever=$RELEASEVER
-        info "You can run '# epm autoorphans' to remove orphaned packages"
+        __fedora_release_upgrade "$1"
         ;;
     zypper-rpm)
         docmd epm repolist
@@ -13412,6 +13782,7 @@ epm_remove_low()
             cd - >/dev/null
             return $RES ;;
         *-dpkg|-dpkg)
+            [ -n "$noscripts" ] && warning 'Option --noscripts is not supported for deb packages (dpkg has no such option), package scripts will be run.'
             # shellcheck disable=SC2046
             sudocmd dpkg --purge $(subst_option nodeps --force-all) $(subst_option force --force-remove-reinstreq)  $(print_name "$@")
             return ;;
@@ -13496,7 +13867,7 @@ epm_remove_names()
             sudocmd yum remove $@
             return ;;
         dnf-rpm|dnf5-rpm)
-            sudocmd $DNFCMD $(subst_option dryrun --assumeno) remove $@
+            sudocmd_dnf remove $@
             return ;;
         snappy)
             sudocmd snappy uninstall $@
@@ -13789,7 +14160,7 @@ epm_remove_old_kernels()
 
     case $BASEDISTRNAME in
     "alt")
-        if ! a='' rpm -qa 'kernel-image-*' 2>/dev/null | grep -q . && [ "$1" != "-h" ] && [ "$1" != "--help" ] ; then
+        if ! __alt_has_installed_kernels && [ "$1" != "-h" ] && [ "$1" != "--help" ] ; then
             info "No installed kernel packages, skipping cleaning"
             return
         fi
@@ -14390,6 +14761,11 @@ __prepare_source_package()
     # it is possible there are a few files, we don't support it
     [ -s "$returntarname" ] || fatal 'Can'\''t read result from pack: $returntarname is not a readable file.'
 
+    # a pack.d script from packrules.list can return a tar with yaml metadata: pack it directly, not via alien
+    if [ -z "$SUBGENERIC" ] && rhas "$returntarname" "\.(tar|tar\.gz|tar\.bz2|tar\.xz|tgz)$" && [ -r "$returntarname.eepm.yaml" ] ; then
+        SUBGENERIC='tar'
+    fi
+
     alpkg=$(basename $returntarname)
     # FIXME: looks like a hack with current dir
     if ! [ "$returntarname" -ef "$alpkg" ] ; then
@@ -14452,7 +14828,10 @@ __epm_repack()
 {
     local pkg
     repacked_pkgs=''
-    local packversion="${EPM_REPACK_VERSION:-}"
+    # hyphen is not allowed in rpm version and means revision in deb:
+    # numeric build suffix to plus (like -4 -> +4), pre-release suffix to tilde (like -b1 -> ~b1)
+    # keep in sync with repack.d/generic.sh
+    local packversion="$(echo "${EPM_REPACK_VERSION:-}" | sed -e 's/-\([0-9]\)/+\1/g' -e 's/-/~/g')"
     local packrelease="${EPM_REPACK_RELEASE:-}"
     [ -n "$pkg_urls_downloaded" ] || pkg_urls_downloaded="${EPM_REPACK_URL:-}"
 
@@ -15011,6 +15390,8 @@ epm_repo()
         # keep the type of dnf repos (apt-rpm or rpm-md) for the recreated repos
         __alt_dnf_uses_aptrpm_repos && export EPM_DNF_REPO_TYPE="apt-rpm"
         try_change_alt_repo
+        # install a downloader while the current repos are still available
+        [ "$BASEDISTRNAME" = "alt" ] && [ "$PMTYPE" != "apt-rpm" ] && __alt_assure_downloader
         epm repo rm all
         epm addrepo "$@" || fatal 'Cannot add repo "'$@'", restoring...'
         # Restore mirror if it was detected
@@ -15320,13 +15701,17 @@ __epm_addkey_deb()
     [ -s /etc/apt/trusted.gpg.d/$name.gpg ] && return
 
     if [ -z "$fingerprint" ] ; then
-        local tmpfile=$(__epm_get_file_from_url $url) || fatal
-        if cat $tmpfile | head -n3 | grep -- "-----BEGIN PGP PUBLIC KEY BLOCK-----" ; then
+        local tmpfile
+        tmpfile=$(__epm_get_file_from_url $url) || fatal
+        if head -n3 $tmpfile | grep -q -- "-----BEGIN PGP PUBLIC KEY BLOCK-----" ; then
             # This is a GnuPG extension to OpenPGP
-            cat $tmpfile | a= gpg --dearmor >$tmpfile
+            assure_exists gpg gnupg
+            remove_on_exit $tmpfile.gpg
+            a= gpg --dearmor <$tmpfile >$tmpfile.gpg || fatal
+            tmpfile=$tmpfile.gpg
         fi
-        sudocmd apt-key add $tmpfile
-
+        # put the key where [signed-by=/etc/apt/trusted.gpg.d/$name.gpg] expects it (apt-key is deprecated)
+        sudocmd install -m 0644 $tmpfile /etc/apt/trusted.gpg.d/$name.gpg
         return
     fi
     sudocmd apt-key adv --keyserver "$url" --recv "$fingerprint"
@@ -15537,7 +15922,7 @@ epm_repochange()
 
 __epm_repodisable_alt()
 {
-    assure_root
+    __assure_root_for_apt_sources
     case "$1" in
         --regex|--regexp)
             regexp="--regexp"
@@ -15573,7 +15958,7 @@ case $PMTYPE in
         local files
         files="$(__find_deb822_files_by_pattern "$1")"
         if [ -n "$files" ] ; then
-            assure_root
+            __assure_root_for_apt_sources
             echo "$files" | while read f ; do
                 info "Disabling $f ..."
                 __deb822_disable "$f"
@@ -15612,7 +15997,7 @@ esac
 
 __epm_repoenable_alt()
 {
-    assure_root
+    __assure_root_for_apt_sources
     local rl
     # ^rpm means full string
     if rhas "$1" "\^rpm" ; then
@@ -15646,7 +16031,7 @@ case $PMTYPE in
         local files
         files="$(__find_deb822_files_by_pattern "$1")"
         if [ -n "$files" ] ; then
-            assure_root
+            __assure_root_for_apt_sources
             echo "$files" | while read f ; do
                 info "Enabling $f ..."
                 __deb822_enable "$f"
@@ -16040,11 +16425,13 @@ __epm_repoindex_alt()
         return
     fi
 
+    local res=0
     for arch in $archlist; do
         [ -d "$REPO_DIR/$arch/RPMS.$REPO_NAME" ] || continue
         mkdir -pv "$REPO_DIR/$arch/base/"
-        docmd genbasedir --bloat --progress $sign $default_key --topdir=$REPO_DIR $arch $REPO_NAME
+        docmd genbasedir --bloat --progress $sign $default_key --topdir=$REPO_DIR $arch $REPO_NAME || res=1
     done
+    return $res
 }
 
 __epm_repoindex_deb()
@@ -16818,6 +17205,7 @@ __epm_repo_pkgdel_alt()
             for i in $rd/$1* ; do
                 [ -e "$i" ] || continue
                 [ "$1" = "$(epm print name for package $i)" ] || continue
+                [ -z "$__repo_replace_arch" ] || [ "$__repo_replace_arch" = "$(epm print arch for package "$i")" ] || continue
                 rm -v "$i"
             done
         done
@@ -16850,6 +17238,7 @@ __epm_repo_pkgdel_rpmmd()
         for i in "$REPO_DIR"/$1*.rpm ; do
             [ -e "$i" ] || continue
             [ "$1" = "$(epm print name for package "$i")" ] || continue
+            [ -z "$__repo_replace_arch" ] || [ "$__repo_replace_arch" = "$(epm print arch for package "$i")" ] || continue
             rm -v "$i"
         done
         shift
@@ -16865,6 +17254,8 @@ __epm_repo_pkgupdate_alt()
     # Keep only the newest EVR for each name/architecture pair.
     local selected_dir candidate candidate_name candidate_arch candidate_epoch candidate_evr
     local selected_file selected_evr selected_package comparison
+    # pkgupdate replaces one architecture; standalone pkgdel still removes all.
+    local __repo_replace_arch
     selected_dir="$(mktemp -d)" || fatal "Cannot create temp directory"
 
     for candidate in "$@" ; do
@@ -16887,6 +17278,7 @@ __epm_repo_pkgupdate_alt()
         [ -s "$selected_file" ] || continue
         selected_package="$(sed -n '2p' "$selected_file")"
         candidate_name="$(epm print name for package "$selected_package")" || fatal
+        __repo_replace_arch="$(epm print arch for package "$selected_package")" || fatal
         __epm_repo_pkgdel_$__repo_kind "$dir" "$candidate_name"
         __epm_repo_pkgadd_$__repo_kind "$dir" "$selected_package"
     done
@@ -17067,7 +17459,7 @@ __restore_alt_repo_lists()
     [ -d "$SAVELISTDIR/apt" ] || return 0
 
     mkdir -p /etc/apt/ /etc/apt/sources.list.d/
-    for i in $SAVELISTDIR/apt/sources.list $SAVELISTDIR/apt/sources.list.d/*.list ; do
+    for i in $SAVELISTDIR/apt/sources.list $SAVELISTDIR/apt/sources.list.d/*.list $SAVELISTDIR/apt/sources.list.d/*.sources ; do
         [ -s "$i" ] || continue
         local DD="$(echo "$i" | sed -e "s|$SAVELISTDIR|/etc|")"
         # restore only if there are differences
@@ -17289,13 +17681,17 @@ __epm_elf_requires()
     fi
 
     for i in $* ; do
-        if file -L "$i" | grep -q " ELF 32-bit " ; then
-            __epm_elf32_requires "$i"
-        elif file -L "$i" | grep -q " ELF 64-bit " ; then
-            __epm_elf64_requires "$i"
-        else
-            warning "Unknown ELF binary"
-        fi
+        case "$(get_elf_class "$i")" in
+            32)
+                __epm_elf32_requires "$i"
+                ;;
+            64)
+                __epm_elf64_requires "$i"
+                ;;
+            *)
+                warning 'Unknown ELF binary $i'
+                ;;
+        esac
     done
 }
 
@@ -17350,13 +17746,14 @@ case $PMTYPE in
             __epm_alt_rpm_requires $pkg_names
             return
         else
+            set_aptcache
             if [ -n "$verbose" ] ; then
-                CMD="apt-cache depends"
+                CMD="$APTCACHE depends"
             else
                 if [ -n "$short" ] ; then
-                    LC_ALL=C docmd apt-cache depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs | sed -e "s| .*||"
+                    LC_ALL=C docmd $APTCACHE depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs | sed -e "s| .*||"
                 else
-                    LC_ALL=C docmd apt-cache depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs
+                    LC_ALL=C docmd $APTCACHE depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs
                 fi
                 return
             fi
@@ -17425,7 +17822,8 @@ case $PMTYPE in
             a='' dpkg -s $pkg_names | grep "^Depends:" | sed "s|^Depends:||g"
             return
         else
-            CMD="apt-cache depends"
+            set_aptcache
+            CMD="$APTCACHE depends"
         fi
         ;;
     emerge)
@@ -18156,7 +18554,8 @@ local CMD
 local string="$*"
 case $PMTYPE in
     apt-rpm|apt-dpkg)
-        CMD="apt-cache search --"
+        set_aptcache
+        CMD="$APTCACHE search --"
         ;;
     apm-rpm)
         docmd apm system search -- $string
@@ -18322,7 +18721,7 @@ __epm_search_make_grep()
     listN=$(__convert_glob__to_regexp "$listN")
 
     if [ -n "$short" ] ; then
-        echon " | sed -e \"s| .*||g\""
+        echon " | sed -e \"s|^[[:blank:]]*||\" -e \"s|[[:blank:]].*||\""
     fi
 
     [ -n "$listN" ] && echon " | grep -E -i -v -- \"$listN\""
@@ -18650,6 +19049,7 @@ get_task_packages()
             fi
             continue
         fi
+        [ "$(get_task_state "$tn")" = "FAILED" ] && warning 'Task $tn state is FAILED, its packages may be broken or incomplete.'
         get_task_packages_list "$tn"
         [ "$DISTRARCH" = "x86_64" ] || continue
         get_task_arepo_status "$tn" || continue
@@ -18697,6 +19097,15 @@ __alt_dnf_repo_type()
         return
     fi
     echo "rpm-md"
+}
+
+__alt_assure_downloader()
+{
+    is_command curl && return
+    is_command wget && return
+    try_assure_exists curl && return
+    is_command apt-get && PMTYPE=apt-rpm try_assure_exists curl && return
+    fatal 'There are no wget nor curl in the system. Install something with $ epm install curl'
 }
 
 __alt_dnf_uses_aptrpm_repos()
@@ -18877,6 +19286,11 @@ __alt_dnf_installonly_opt()
     modules="$(estrlist union "$* $(a='' rpm -qa --qf '%{NAME}\n' 'kernel-modules-*' 2>/dev/null)")"
     [ -n "$modules" ] || return 0
     echo "--setopt=installonlypkgs=$cur,$(echo $modules | tr ' ' ',')"
+}
+
+__alt_has_installed_kernels()
+{
+    a='' rpm -qa 'kernel-image-*' 2>/dev/null | grep -q .
 }
 
 # File bin/epm-sh-altlinux-contents-index:
@@ -19091,6 +19505,12 @@ update_alt_contents_index()
                 __add_to_contents_index_list "$MIRRORURL" "$LOCALPATH/contents_index.gz"
                 continue
             fi
+            # the same compressed index via https (rsync can be blocked or fail occasionally)
+            local HTTPSMIRRORURL="$(echo "$MIRRORURL" | sed -e "s|^rsync://|https://|")"
+            if eget_alt_contents_index "$HTTPSMIRRORURL/base/contents_index.gz" "$LOCALPATH/contents_index.gz" ; then
+                __add_to_contents_index_list "$HTTPSMIRRORURL" "$LOCALPATH/contents_index.gz"
+                continue
+            fi
         fi
 
         if rhas "$URL" "archive/" ; then
@@ -19149,11 +19569,36 @@ __ak_apt_parse_version()
     echo "$v $bt"
 }
 
+__ak_setup_apt_cache()
+{
+    __ak_is_dnf || set_aptcache --tmpcache
+}
+
+__ak_apt_cache()
+{
+    a='' ${APTCACHE:-apt-cache} $__EPM_APT_REPO_OPTIONS "$@"
+}
+
+__ak_repo_ids_name=''
+__ak_repo_ids=''
+
+__ak_remember_repo_ids()
+{
+    __ak_is_dnf && return 0
+    __ak_repo_ids_name=''
+    __ak_repo_ids="$(__ak_apt_repo_ids "$1")"
+    __ak_repo_ids_name="$1"
+}
+
 __ak_apt_repo_ids()
 {
     local id
-    a='' apt-cache $__EPM_APT_REPO_OPTIONS pkgnames "$1#" 2>/dev/null | while read -r id ; do
-        a='' apt-cache $__EPM_APT_REPO_OPTIONS policy "$id" 2>/dev/null | grep -q -w 'pkglist$' && echo "$id"
+    if [ -n "$__ak_repo_ids_name" ] && [ "$1" = "$__ak_repo_ids_name" ] ; then
+        [ -z "$__ak_repo_ids" ] || echo "$__ak_repo_ids"
+        return 0
+    fi
+    __ak_apt_cache pkgnames "$1#" 2>/dev/null | while read -r id ; do
+        __ak_apt_cache policy "$id" 2>/dev/null | grep -q -w 'pkglist$' && echo "$id"
     done
 }
 
@@ -19176,7 +19621,7 @@ __ak_repo_kernels()
         return
     fi
     local name id
-    for name in $(a='' apt-cache $__EPM_APT_REPO_OPTIONS pkgnames 'kernel-image-' 2>/dev/null | grep '#' | grep -v -- '-debuginfo#' | sed -e 's|#.*||' | sort -u) ; do
+    for name in $(__ak_apt_cache pkgnames 'kernel-image-' 2>/dev/null | grep '#' | grep -v -- '-debuginfo#' | sed -e 's|#.*||' | sort -u) ; do
         for id in $(__ak_apt_repo_ids "$name") ; do
             echo "$name $(__ak_apt_parse_version "${id#*#}")"
         done
@@ -19195,7 +19640,7 @@ __ak_repo_modules()
         [ "$(__ak_apt_parse_version "${id#*#}" | cut -d' ' -f1)" = "$version" ] && echo "$id"
     done | head -n1)"
     [ -n "$id" ] || return 0
-    a='' apt-cache $__EPM_APT_REPO_OPTIONS whatdepends "$id" 2>/dev/null | grep "kernel-modules-.*-$flavour#" | \
+    __ak_apt_cache whatdepends "$id" 2>/dev/null | grep "kernel-modules-.*-$flavour#" | \
         sed -e 's|-[^-]*-[^-]*$||' -e 's|^ *||' | sort -u | while read -r id ; do
             echo "${id%%#*} $(__ak_apt_parse_version "${id#*#}" | cut -d' ' -f1)"
     done
@@ -19206,27 +19651,16 @@ __ak_install()
     local yes=''
     [ -n "$non_interactive" ] || [ -n "$force" ] && yes='-y'
     if __ak_is_dnf ; then
-        local items='' i modules=''
+        local i modules=''
         for i in "$@" ; do
-            case "$i" in
-                *=*)
-                    items="$items ${i%%=*}-${i#*=}"
-                    ;;
-                *)
-                    items="$items $i"
-                    ;;
-            esac
             case "$i" in
                 kernel-modules-*)
                     modules="$modules ${i%%=*}"
                     ;;
             esac
         done
-        sudocmd $DNFCMD $yes $(subst_option dryrun --assumeno) $(subst_option download_only --downloadonly) $(__alt_dnf_installonly_opt $modules) install $items
-        local RES=$?
-        # dnf returns error on --assumeno
-        [ -n "$dryrun" ] && return 0
-        return $RES
+        sudocmd_dnf $yes $(subst_option download_only --downloadonly) $(__alt_dnf_installonly_opt $modules) install $(echo "$*" | exp_with_rpm_version)
+        return
     fi
     sudocmd apt-get $__EPM_APT_REPO_OPTIONS install -o APT::Install::Virtual=true $yes $reinstall $(subst_option dryrun --simulate) $(subst_option download_only -d) "$@"
 }
@@ -19236,15 +19670,9 @@ __ak_remove()
     local yes=''
     [ -n "$non_interactive" ] || [ -n "$force" ] && yes='-y'
     if __ak_is_dnf ; then
-        local items='' i
-        for i in "$@" ; do
-            items="$items ${i%%=*}-${i#*=}"
-        done
         # dnf removes kernel modules for removed kernels as dependent packages
-        sudocmd $DNFCMD $yes $(subst_option dryrun --assumeno) remove $items
-        local RES=$?
-        [ -n "$dryrun" ] && return 0
-        return $RES
+        sudocmd_dnf $yes remove $(echo "$*" | exp_with_rpm_version)
+        return
     fi
     sudocmd apt-get $yes $(subst_option dryrun --simulate) remove "$@"
 }
@@ -19326,7 +19754,9 @@ __ak_max_version()
 
 __ak_installed_modules()
 {
-    a='' rpm -qa --qf '%{NAME}\n' "kernel-modules-*-$1" 2>/dev/null | sed -e "s|^kernel-modules-||" -e "s|-$1\$||" | sort -u
+    a='' rpm -qa --qf '[%{NAME} %{REQUIRENAME} %{REQUIREVERSION}\n]' "kernel-modules-*-$1" 2>/dev/null | \
+        awk -v k="kernel-image-$1" -v v="$2" '{ sub(/^[0-9]+:/, "", $3) } v == "" || ($2 == k && ($3 == v || index($3, v ":") == 1)) { print $1 }' | \
+        sed -e "s|^kernel-modules-||" -e "s|-$1\$||" | sort -u
 }
 
 __ak_next_flavours()
@@ -19461,6 +19891,8 @@ Options:
   -n, --dry-run        simulate install
   -d, --download-only  download packages, but do not install
   --no-kernel          exclude the kernel-image from install
+  --set-default KERNEL make the installed kernel default for boot (flavour for its latest kernel,
+                       6.12.10-6.12-alt1 or kernel-image-6.12-6.12.10-alt1)
 
 Run epm remove-old-kernels to uninstall unused kernels.
 '
@@ -19470,7 +19902,7 @@ epm_alt_update_kernel()
 {
     local ak_flavour='' ak_release='' ak_user_flavour=''
     local all='' list='' headers='' debuginfo='' firmware='' nokernel='' update=''
-    local addmodules='' delmodules='' opt
+    local addmodules='' delmodules='' set_default='' opt
     local interactive_select=''
     while [ -n "$1" ] ; do
         opt="$1"
@@ -19513,6 +19945,11 @@ epm_alt_update_kernel()
             --no-kernel)
                 nokernel=1
                 ;;
+            --set-default)
+                set_default="$2"
+                [ -n "$set_default" ] || fatal 'Kernel is not specified for --set-default'
+                shift
+                ;;
             -u|--update)
                 update=1
                 ;;
@@ -19542,6 +19979,12 @@ epm_alt_update_kernel()
         shift
     done
     [ -n "$release_arg" ] && __ak_parse_release "$release_arg"
+    __ak_setup_apt_cache
+
+    if [ -n "$set_default" ] ; then
+        __ak_set_default_kernel "$set_default"
+        return
+    fi
 
     if [ -n "$update" ] ; then
         docmd epm update || return
@@ -19586,16 +20029,20 @@ epm_alt_update_kernel()
 
     # get available kernels, switch to the next flavour if the current one is not available
     local kernels
+    __ak_remember_repo_ids "kernel-image-$kernel_flavour"
     kernels="$(__ak_repo_versions "kernel-image-$kernel_flavour")"
     if [ -z "$kernels" ] ; then
         info 'There are no available kernels with flavour $kernel_flavour'
         [ -z "$ak_user_flavour" ] || fatal 'Remove $ak_user_flavour to attempt an automatic upgrade.'
-        local current_kver="$uname_r"
+        # compare kernel versions only: 6.6.58-un-def-alt1 is newer than 6.6.58-alt1 for rpm (ALT bug 51945)
+        local current_kver
+        current_kver="$(__ak_version_from_release "$uname_r")"
         echo "$kernel_flavour" | grep -q -E '^[0-9]+\.[0-9]+$' && current_kver="$kernel_flavour"
         info 'Searching for a newer flavour (>= $current_kver) ...'
         kernel_flavour="$(__ak_next_flavours "$current_kver" | tail -n1)"
         [ -n "$kernel_flavour" ] || fatal "No newer flavours found. Use -t to select another flavour."
         info 'Upgrade to the next available flavour $kernel_flavour'
+        __ak_remember_repo_ids "kernel-image-$kernel_flavour"
         kernels="$(__ak_repo_versions "kernel-image-$kernel_flavour")"
     fi
 
@@ -19659,9 +20106,13 @@ epm_alt_update_kernel()
         allnames="$(estrlist exclude "$delmodules" "$allnames")"
     fi
 
+    # modules installed for the booted kernel, not for older kernels of the flavour (ALT bug 29408)
+    local booted_modules
+    booted_modules="$(__ak_installed_modules "$current_flavour" "$(__ak_version_from_release "$uname_r")")"
+
     # check if selected kernel has all external modules installed for the booted kernel
     local lost
-    lost="$(estrlist exclude "$allnames" "$(__ak_installed_modules "$current_flavour")")"
+    lost="$(estrlist exclude "$allnames" "$booted_modules")"
     lost="$(estrlist exclude "$delmodules" "$lost")"
     if [ -n "$lost" ] ; then
         warning 'Selected kernel does not have the following external module(s) which you have installed for your booted $current_flavour kernel:' $lost
@@ -19673,7 +20124,10 @@ epm_alt_update_kernel()
     if [ -n "$all" ] ; then
         selected="$allnames"
     else
-        selected="$(estrlist union "$(__ak_installed_modules "$kernel_flavour") $(__ak_installed_modules "$current_flavour") $addmodules")"
+        # all modules of another flavour we switch to (we can't boot it to update)
+        local flavour_modules=''
+        [ "$kernel_flavour" = "$current_flavour" ] || flavour_modules="$(__ak_installed_modules "$kernel_flavour")"
+        selected="$(estrlist union "$flavour_modules $booted_modules $addmodules")"
         if [ -n "$interactive_select" ] ; then
             assure_exists fzf
             local chosen
@@ -19700,7 +20154,7 @@ epm_alt_update_kernel()
     local needwork="$force$reinstall" i
     if [ -z "$needwork" ] ; then
         for i in $kernel_to_install $modules $extra ; do
-            a='' rpm -q "$(echo "$i" | sed -e 's|=|-|')" >/dev/null 2>&1 || needwork=1
+            a='' rpm -q "$(echo "$i" | exp_with_rpm_version)" >/dev/null 2>&1 || needwork=1
         done
     fi
     if [ -z "$needwork" ] ; then
@@ -19710,20 +20164,100 @@ epm_alt_update_kernel()
 
     __ak_install $kernel_to_install $modules $extra || fatal 'Failed to install kernel $kernel_flavour-$kmaxver packages'
     [ -n "$dryrun" ] || [ -n "$download_only" ] && return 0
+    [ -n "$kernel_to_install" ] && { __ak_check_initrd "kernel-image-$kernel_flavour-$kmaxver" || return ; }
     sync
     __ak_x11_setup_drv $selected
+}
+
+__ak_initrd_trigger_works()
+{
+    [ -d /proc/sys ] && [ -d /sys/class ] && [ -x /sbin/installkernel ]
+}
+
+__ak_initrd_exists()
+{
+    if [ -x "$1" ] ; then
+        [ -s "$1/initrd-$2.img" ]
+    else
+        sudorun test -s "$1/initrd-$2.img"
+    fi
+}
+
+__ak_check_initrd()
+{
+    local kpkg="$1" vmlinuz kr
+    local bootdir="${EPM_BOOT_DIR:-/boot}" installkernel="${EPM_INSTALLKERNEL:-/sbin/installkernel}"
+    __ak_initrd_trigger_works || return 0
+    vmlinuz="$(a='' rpm -ql "$kpkg" 2>/dev/null | grep -m1 '^/boot/vmlinuz-')" || return 0
+    kr="${vmlinuz#/boot/vmlinuz-}"
+    __ak_initrd_exists "$bootdir" "$kr" && return 0
+    warning 'initrd $bootdir/initrd-$kr.img for the new kernel $kpkg is missing, trying to create it again.'
+    sudocmd "$installkernel" "$kr" && __ak_initrd_exists "$bootdir" "$kr" && return 0
+    warning 'initrd $bootdir/initrd-$kr.img for the new kernel $kpkg was not created (see make-initrd errors above).'
+    warning 'Do not reboot: the boot menu entry for the new kernel has no initrd.'
+    info 'Fix the errors and run # /sbin/installkernel $kr (or remove the kernel: # epm remove $kpkg)'
+    return 1
+}
+
+__ak_installed_kernels()
+{
+    a='' rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{BUILDTIME}\n' 'kernel-image-*' 2>/dev/null | grep -v -- "-debuginfo " | sed -e 's|^kernel-image-||'
+}
+
+__ak_resolve_installed_kernel()
+{
+    local k="$1" mode="$2" installed ver ak_flavour='' ak_release='' ak_user_flavour=''
+    installed="$(cat)"
+    if [ "$mode" != "release" ] && echo "$installed" | grep -q "^${k#kernel-image-} " ; then
+        ak_flavour="${k#kernel-image-}"
+        ver="$(echo "$installed" | grep "^$ak_flavour " | cut -d' ' -f2,3 | __ak_max_line | cut -d' ' -f1)"
+        echo "$ak_flavour $ver"
+        return
+    fi
+    # strip arch from rpm -q output
+    k="$(echo "$k" | sed -E -e 's/\.(x86_64|i586|aarch64|armh|ppc64le|riscv64|loongarch64|e2k(v[0-9]+)?|noarch)$//')"
+    __ak_parse_release "$k"
+    [ -n "$ak_flavour" ] || fatal 'Kernel $k is not installed. Use an installed flavour or kernel-image-FLAVOUR-VERSION-RELEASE format.'
+    echo "$installed" | grep -q "^$ak_flavour $ak_release\( \|\$\)" || fatal 'Kernel kernel-image-$ak_flavour-$ak_release is not installed.'
+    echo "$ak_flavour $ak_release"
+}
+
+__ak_set_default_kernel()
+{
+    local fr kpkg vmlinuz kr saved
+    local bootdir="${EPM_BOOT_DIR:-/boot}" installkernel="${EPM_INSTALLKERNEL:-/sbin/installkernel}"
+    fr="$(__ak_installed_kernels | __ak_resolve_installed_kernel "$1")" || return
+    kpkg="kernel-image-${fr% *}-${fr#* }"
+    vmlinuz="$(a='' rpm -ql "$kpkg" 2>/dev/null | grep -m1 '^/boot/vmlinuz-')" || fatal 'Can'"'"'t find kernel image in $kpkg package.'
+    kr="${vmlinuz#/boot/vmlinuz-}"
+    [ -x "$installkernel" ] || fatal 'There is no $installkernel, install bootloader-utils package.'
+    sudocmd "$installkernel" --keep-initrd "$kr" || fatal 'Failed to set $kpkg as default kernel.'
+
+    # GRUB_DEFAULT=saved: the remembered entry overrides the first one
+    if [ -s "$bootdir/grub/grubenv" ] && is_command grub-editenv ; then
+        saved="$(a='' grub-editenv "$bootdir/grub/grubenv" list 2>/dev/null | sed -n -e 's|^saved_entry=||p')"
+        case "$saved" in
+            ''|0|gnulinux-simple-*)
+                ;;
+            *)
+                info 'Resetting saved GRUB entry $saved to boot the first menu entry'
+                sudocmd grub-editenv "$bootdir/grub/grubenv" unset saved_entry
+                ;;
+        esac
+    fi
+    info 'Default kernel is $kpkg ($kr).'
 }
 
 __ak_backup_kernel_release()
 {
     [ -f /var/log/wtmp ] || return
-    a='' last -a reboot 2>/dev/null | awk '$ 10 ~ /+/ {print $11; exit }'
+    a='' last -a reboot 2>/dev/null | awk -v cur="$1" '$ 10 ~ /+/ && $ 11 != cur {print $11; exit }'
 }
 
 epm_alt_remove_old_kernels_help()
 {
     message 'epm remove-old-kernels - remove old kernels (the same as remove-old-kernels)
-Usage: epm remove-old-kernels [options]
+Usage: epm remove-old-kernels [options] [kernel...]
 
 Options:
   -f, -y, --force   do not ask for removal confirmation
@@ -19733,6 +20267,9 @@ Options:
   -A, --purge       purge other flavours
   --no-backup       do not keep the backup kernel
 
+Kernels can be listed as kernel-image-6.12-6.12.111-alt1 or 6.12.111-6.12-alt1 (uname -r format),
+then only these kernels will be removed.
+
 Note: currently booted and backup kernels will not be removed.
 The backup kernel is the latest kernel with uptime of more than a day.
 All numeric kernels (x.y) are considered to be a single flavour.
@@ -19741,7 +20278,7 @@ All numeric kernels (x.y) are considered to be a single flavour.
 
 epm_alt_remove_old_kernels()
 {
-    local kernel_flavour='' all='' nobackup='' opt
+    local kernel_flavour='' all='' nobackup='' kernels='' opt
     while [ -n "$1" ] ; do
         opt="$1"
         case "$opt" in
@@ -19768,8 +20305,11 @@ epm_alt_remove_old_kernels()
             -f|-y|--force)
                 force="--force"
                 ;;
-            *)
+            -*)
                 fatal 'Unknown option $opt for remove-old-kernels'
+                ;;
+            *)
+                kernels="$kernels $opt"
                 ;;
         esac
         shift
@@ -19787,7 +20327,22 @@ epm_alt_remove_old_kernels()
 
     # installed kernels as "flavour version buildtime" lines
     local all_kernels
-    all_kernels="$(a='' rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{BUILDTIME}\n' 'kernel-image-*' 2>/dev/null | grep -v -- "-debuginfo " | sed -e 's|^kernel-image-||')"
+    all_kernels="$(__ak_installed_kernels)"
+
+    # remove the listed kernels only (ALT bug 55852)
+    if [ -n "$kernels" ] ; then
+        local k fr package remove='' remove_items=''
+        for k in $kernels ; do
+            fr="$(echo "$all_kernels" | __ak_resolve_installed_kernel "$k" release)" || return
+            package="kernel-image-${fr% *}-${fr#* }"
+            [ "$package" = "$current_kernel_package" ] && fatal 'Kernel $package is currently booted, it can'"'"'t be removed.'
+            remove="$remove $package"
+            remove_items="$remove_items kernel-image-${fr% *}=${fr#* }"
+        done
+        message "Will be removing kernels:" $remove
+        __ak_remove $remove_items
+        return
+    fi
 
     if [ -z "$kernel_flavour" ] && echo "$current_flavour" | grep -q -E '^[0-9]+\.[0-9]+$' ; then
         # booted into one of x.y flavours
@@ -19808,12 +20363,17 @@ epm_alt_remove_old_kernels()
     local backup_package=''
     if [ -z "$nobackup" ] ; then
         local backup_release
-        backup_release="$(__ak_backup_kernel_release)"
-        if [ -n "$backup_release" ] && [ "$backup_release" != "$uname_r" ] ; then
+        backup_release="$(__ak_backup_kernel_release "$uname_r")"
+        if [ -n "$backup_release" ] ; then
             backup_package="$(a='' rpm -qf --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' "/lib/modules/$backup_release/kernel" 2>/dev/null)" || backup_package=''
             [ -n "$backup_package" ] && info 'Previous kernel with uptime more than a day: $backup_package (backup)'
-        elif [ -z "$backup_release" ] ; then
-            warning "Backup kernel is not determined."
+        fi
+        # wtmp can be rotated or flooded by audit: keep the newest kernel except the booted one (ALT bug 53849)
+        if [ -z "$backup_package" ] ; then
+            backup_package="$(echo "$all_kernels" | while read -r f v bt ; do
+                    [ -n "$f" ] && [ "kernel-image-$f-$v" != "$current_kernel_package" ] && echo "$v ${bt:-0} $f"
+                done | __ak_max_line | awk '{print "kernel-image-" $3 "-" $1}')"
+            [ -n "$backup_package" ] && warning 'Backup kernel is not determined, keep the previous kernel $backup_package.'
         fi
     fi
 
@@ -20005,7 +20565,11 @@ __get_alt_mirror_baseurl()
     [ -n "$host" ] || return 1
     # reuse the mirror only if its host is one of the known ALT mirrors
     __get_alt_mirror_hosts 2>/dev/null | grep -Fxq "$host" || return 1
-    __get_alt_mirror_url_by_host "$host"
+    local mirror_url
+    mirror_url="$(__get_alt_mirror_url_by_host "$host")" || return 1
+    [ -n "$mirror_url" ] || return 1
+    # keep the scheme of the configured repo: apt-https may be not installed
+    echo "${url%%://*}://${mirror_url#*://}"
 }
 
 __generate_alt_sourceslist()
@@ -20071,6 +20635,14 @@ EOF
     # (refresh: drop dangling links from a previous run, then link current files)
     find "$__EPM_APT_TMPDIR/lists/" -maxdepth 1 -type l ! -exec test -e {} \; -delete 2>/dev/null
     ln -sf /var/lib/apt/lists/*.* "$__EPM_APT_TMPDIR/lists/" 2>/dev/null
+    # deb822 system sources (Debian 12+, Ubuntu 24.04+) are missed in __get_system_sourceslist output: use them as is
+    find "$__EPM_APT_TMPDIR/sourceparts/" -maxdepth 1 -name "*.sources" -delete 2>/dev/null
+    [ -n "$EPM_APT_SOURCES_LIST" ] && return
+    local f
+    for f in "${EPM_APT_SOURCES_ROOT:-}/etc/apt/sources.list.d"/*.sources ; do
+        [ -s "$f" ] || continue
+        ln -s "$f" "$__EPM_APT_TMPDIR/sourceparts/"
+    done
 }
 
 __get_system_sourceslist()
@@ -20090,11 +20662,11 @@ __get_system_sourceslist()
 
 __generate_task_sourceslist()
 {
-    local tn
+    local tn res=0
     for tn in "$@" ; do
         local url="https://git.altlinux.org/tasks/$tn/build/repo"
-        url="$(eget --get-real-url "$url")" || { warning "Can't access task $tn repo" ; continue ; }
-        local arch
+        url="$(eget --get-real-url "$url")" || { warning "Can't access task $tn repo" ; res=1 ; continue ; }
+        local arch found=''
         for arch in noarch $DISTRARCH $([ "$DISTRARCH" = "x86_64" ] && echo "x86_64-i586") ; do
             eget --check-url "$url/$arch/base/" 2>/dev/null || continue
             local rd="$(eget --list "$url/$arch/RPMS.*" 2>/dev/null)"
@@ -20102,8 +20674,12 @@ __generate_task_sourceslist()
             local comp="$(echo "$rd" | sed -e 's|/*$||' -e 's|.*\.||')"
             [ "$comp" = "*" ] && continue
             echo "rpm $url $arch $comp"
+            found=1
         done
+        # without the task repo apt silently takes the same named packages from the system repos
+        [ -n "$found" ] || { warning 'Task $tn repo is not available.' ; res=1 ; }
     done
+    return $res
 }
 
 __use_tmp_apt_for_branch()
@@ -20116,7 +20692,9 @@ __use_tmp_apt_for_branch()
 __use_tmp_apt_for_tasks()
 {
     __setup_tmp_apt_dir
-    { __get_system_sourceslist ; echo ; __generate_task_sourceslist "$@" ; } > "$__EPM_APT_TMPDIR/sources.list"
+    local tasklist
+    tasklist="$(__generate_task_sourceslist "$@")" || return
+    { __get_system_sourceslist ; echo ; echo "$tasklist" ; } > "$__EPM_APT_TMPDIR/sources.list"
     # tolerate partial failures (some system repos may have broken GPG keys etc.)
     __epm_update || warning "Some repos failed to update, but continuing anyway"
 }
@@ -20201,17 +20779,20 @@ __use_tmp_dnf_for_tasks()
     local tn url vendor arch comp
     __EPM_DNF_REPO_OPTIONS=''
     for tn in "$@" ; do
-        url="$(eget --get-real-url "https://git.altlinux.org/tasks/$tn/build/repo")" || { warning "Can't access task $tn repo" ; continue ; }
+        url="$(eget --get-real-url "https://git.altlinux.org/tasks/$tn/build/repo")" || { warning "Can't access task $tn repo" ; return 1 ; }
         url="${url%/}"
         vendor="$(get_task_sign "$tn" | tr -d '[]')"
+        local found=''
         while read -r arch comp ; do
             [ -n "$comp" ] || continue
             __EPM_DNF_REPO_OPTIONS="$__EPM_DNF_REPO_OPTIONS $(__alt_dnf_aptrpm_repo_options "tmp-task-$tn-$arch" "$url/$arch" "$comp" "$vendor")"
+            found=1
         done <<EOF
 $(__alt_dnf_aptrpm_probe_url "$url")
 EOF
+        # without the task repo dnf silently takes the same named packages from the system repos
+        [ -n "$found" ] || { warning 'Task $tn repo is not available.' ; return 1 ; }
     done
-    [ -n "$__EPM_DNF_REPO_OPTIONS" ]
 }
 
 __use_dnf_with_named_repo()
@@ -20430,11 +21011,16 @@ __unpack_files_from_tarball()
 
     # append %files list to spec
     local specfile="$tmpbuilddir/$name.spec"
+    # '%' is escaped as '%%' (rpm expands macros in the file list)
     ( cd "$buildroot" && find . -mindepth 1 | sed 's|^\./|/|' | LANG=C sort | while read -r f ; do
+        local ef="$f"
+        case "$f" in
+            *%*) ef="$(printf '%s' "$f" | sed -e 's|%|%%|g')" ;;
+        esac
         if [ -d "$buildroot$f" ] && [ ! -L "$buildroot$f" ] ; then
-            echo "%dir \"$f\""
+            echo "%dir \"$ef\""
         else
-            echo "\"$f\""
+            echo "\"$ef\""
         fi
     done ) >> "$specfile"
 }
@@ -20584,6 +21170,11 @@ __epm_check_vendor()
             continue
         fi
 
+        if __epm_korinf_built "$i" "$vendor" ; then
+            warning 'Scripts are ENABLED for package $bi built by Etersoft Korinf. Use --noscripts if you need disable scripts in such packages.'
+            continue
+        fi
+
         if __epm_package_ok_scripts "$i" ; then
             warning 'Scripts are ENABLED for package $bi from outside vendor $vendor (the package is listed in $CONFIGDIR/pkgallowscripts.list).  Use --noscripts if you need disable scripts in such packages.'
             continue
@@ -20617,6 +21208,12 @@ else
     APT_SOURCES_LIST_D="${EPM_APT_SOURCES_ROOT%/}/etc/apt/sources.list.d"
     APT_ALL_SOURCES_LIST="$APT_SOURCES_LIST_D/*.list $APT_SOURCES_LIST_D/*.sources $APT_SOURCES_LIST"
 fi
+
+__assure_root_for_apt_sources()
+{
+    [ -n "$EPM_APT_SOURCES_ROOT$EPM_APT_SOURCES_LIST" ] && return
+    assure_root
+}
 
 __convert_deb822_to_oneline()
 {
@@ -20998,10 +21595,10 @@ _epm_do_simulate()
         yum-rpm)
             set_sudo
             if __use_yum_assumeno ; then
-                store_output sudocmd yum --assumeno install $filenames
+                store_output sudocmd yum --assumeno install $(echo "$filenames" | exp_with_rpm_version)
                 __check_yum_result $RC_STDOUT $?
             else
-                store_output sudocmd yum install $filenames <<EOF
+                store_output sudocmd yum install $(echo "$filenames" | exp_with_rpm_version) <<EOF
 n
 EOF
                 __check_yum_result $RC_STDOUT $?
@@ -21011,7 +21608,7 @@ EOF
             return $RES ;;
         dnf-rpm|dnf5-rpm)
             set_sudo
-            store_output sudocmd $DNFCMD --assumeno install $filenames
+            store_output sudocmd $DNFCMD --assumeno install $(echo "$filenames" | exp_with_rpm_version)
             __check_yum_result $RC_STDOUT $?
             RES=$?
             clean_store_output
@@ -21297,6 +21894,23 @@ __epm_vendor_ok_scripts()
     return $res
 }
 
+__epm_korinf_built()
+{
+    local vendor="$2"
+    [ -n "$vendor" ] || vendor="$(epm print field Vendor for "$1" 2>/dev/null)"
+    [ "$vendor" = "Etersoft Korinf" ] && return 0
+
+    # Korinf builds for ALT have ALT vendor, but are built by Etersoft builder
+    local buildhost
+    buildhost="$(epm print field BuildHost for "$1" 2>/dev/null)"
+    case "$buildhost" in
+        builder.hasher.altlinux.org|builder*.etersoft.ru)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 epm_status_installed()
 {
     local pkg="$1"
@@ -21343,7 +21957,7 @@ epm_status_supported() {
     local distro
     distro=$(epm print info -s)
     case "$distro" in
-        alt|redos|rosa*|mos|astra|fedora|debian|ubuntu)
+        alt|redos|rosa*|mos|astra|fedora|debian|ubuntu|almalinux|rhel)
             return 0
             ;;
         *)
@@ -21389,6 +22003,27 @@ epm_status_signed()
     esac
 }
 
+__epm_status_rhel_vendor()
+{
+    local pkg="$1"
+    local vendor="$(epm print field Vendor for "$pkg" 2>/dev/null)"
+    local release="$(epm print release from package "$pkg" 2>/dev/null)"
+
+    # 6.el10, 20.el10.alma.1, 12.el9_0
+    echo "$release" | grep -q "\.el[0-9]" || return 1
+
+    case "$vendor" in
+        "AlmaLinux"|"Rocky Enterprise Software Foundation"|"CentOS"|"Red Hat, Inc."|"Oracle America"|"Fedora Project")
+            return 0
+            ;;
+        "Koji")
+            # some CentOS Stream packages
+            [ "$DISTRNAME" = "CentOSStream" ] && return 0
+            ;;
+    esac
+    return 1
+}
+
 epm_status_original()
 {
     local pkg="$1"
@@ -21396,6 +22031,15 @@ epm_status_original()
     #is_installed $pkg || fatal "FIXME: implemented for installed packages as for now"
     local distribution="$(epm print field Distribution for "$pkg" 2>/dev/null )"
     local release="$(epm print release from package "$pkg" 2>/dev/null )"
+
+    case $BASEDISTRNAME in
+        almalinux|rhel)
+            epm_status_validate $pkg || return 1
+            epm_status_repacked $pkg && return 1
+            __epm_status_rhel_vendor $pkg
+            return
+            ;;
+    esac
 
     case $DISTRNAME in
         ALTLinux)
@@ -21427,8 +22071,11 @@ epm_status_original()
             epm_status_validate $pkg || return 1
             epm_status_repacked $pkg && return 1
 
-            echo "$distribution" | grep -q "RED SOFT" || return 1
-            echo "$release" | grep -q "el7" || return 1
+            # RED OS 7: Distribution: RED SOFT, release *.el7
+            # RED OS 8: Distribution: redos, Packager: RED SOFT, release *.red80
+            local packager="$(epm print field Packager for "$pkg" 2>/dev/null )"
+            echo "$distribution $packager" | grep -q "RED SOFT" || return 1
+            echo "$release" | grep -q -E "el7|red[0-9]" || return 1
             return 0
             ;;
         ROSA*|MOSDesktop)
@@ -21508,6 +22155,9 @@ epm_status_repacked()
 
             # In packages repackaged via alien maintainer equal to $USER, it is better to use the package description
             [ ! -z "$repacked" ] && return 0
+            # alien converted packages: Maintainer: root <support@eepm.ru>, Version: 3.5.16-epm1.repacked.1
+            epm print field Maintainer for "$pkg" 2>/dev/null | grep -q "<support@eepm.ru>" && return 0
+            epm print field Version for "$pkg" 2>/dev/null | grep -q -- "-epm[0-9]*\.repacked\." && return 0
             ;;
         *)
             fatal 'epm_status_repacked: unsupported $PKGNAME ($BASEDISTRNAME)'
@@ -21546,8 +22196,9 @@ epm_status_thirdparty()
         redos)
             epm_status_validate $pkg || return 1
 
-            echo "$distribution" | grep -q "^RED SOFT" && return 1
+            epm_status_original $pkg && return 1
             echo "$distribution" | grep -q "^EEPM" && return 1
+            epm_status_repacked $pkg && return 1
             return 0
             ;;
         rosa*|mos)
@@ -21562,6 +22213,13 @@ epm_status_thirdparty()
 
             echo "$distribution" | grep -q "^Fedora Project" && return 1
             echo "$distribution" | grep -q "^EEPM" && return 1
+            return 0
+            ;;
+        almalinux|rhel)
+            epm_status_validate $pkg || return 1
+
+            __epm_status_rhel_vendor $pkg && return 1
+            epm_status_repacked $pkg && return 1
             return 0
             ;;
         debian|ubuntu)
@@ -21817,14 +22475,24 @@ get_latest_version()
     URL="https://eepm.ru/app-versions"
     #update_url_if_need_mirrored
     local var
-    var="$(fetch_url "$URL/$1")" || return
+    # do not hang forever on a stalled connection
+    var="$(docmd eget -q --timeout 20 --read-timeout 60 -O- "$URL/$1")" || return
     echo "$var" | head -n1 | cut -d" " -f1
+}
+
+__get_korinf_epm_version()
+{
+    local url
+    url="$(__epm_korinf_site_mask eepm)" || return
+    basename "$url" | sed -n -e 's|^eepm[-_]\([0-9][0-9.]*\)[-_].*|\1|p'
 }
 
 __check_for_epm_version()
 {
     info 'Checking for latest EPM version in Korinf repository...'
-    local latest="$(get_latest_version eepm)"
+    local latest="$(__get_korinf_epm_version)"
+    # fallback: app-versions is updated by the bot with a delay up to a day
+    [ -n "$latest" ] || latest="$(get_latest_version eepm)"
     if [ -z "$latest" ] ; then
         warning "Can't retrieve latest EPM version info."
         return 1
@@ -22087,14 +22755,14 @@ __check_upgrade_conditions()
 epm_upgrade_alt_tasks()
 {
 
-    local installlist="$(get_task_packages "$@")"
+    prepare_task_packages "$@"
 
     [ -n "$verbose" ] && info "Packages from task(s): $installlist"
 
-    if [ -z "$full" ] ; then
-        # hack: drop -devel packages to avoid package provided by multiple packages
-        installlist="$(estrlist reg_exclude ".*-devel .*-devel-static .*-checkinstall .*-debuginfo" "$installlist")"
-    fi
+    [ -n "$full" ] || installlist="$(__epm_alt_task_drop_devel "$installlist")"
+
+    # plain package names (without a task) are upgraded from the repos too
+    installlist="$(estrlist union "$installlist $plain_packages")"
 
     # install only installed packages (simulate upgrade packages)
     installlist="$(get_only_installed_packages "$installlist")"
@@ -22106,29 +22774,13 @@ epm_upgrade_alt_tasks()
         return 22
     fi
 
-    local task_numbers=""
-    local arg
-    for arg in "$@" ; do
-        local tn="$(get_tasknumber_from_arg "$arg")"
-        [ -n "$tn" ] && task_numbers="$task_numbers $tn"
-    done
-
-    if [ "$PMTYPE" != "apt-rpm" ] ; then
-        __epm_install_alt_task_files "$installlist" $task_numbers
-        return
-    fi
-
-    local res
-    __use_tmp_apt_for_tasks $task_numbers || return 1
-    (pkg_names="$installlist" epm_install)
-    res=$?
-    return $res
+    __epm_install_alt_task_list "$installlist" $unique_tasks
 }
 
 epm_upgrade()
 {
     if [ -n "$exclude" ] ; then
-        __epm_exclude_apply
+        __epm_exclude_apply || return 1
     fi
 
     __epm_upgrade_do "$@"
@@ -22262,14 +22914,13 @@ __epm_upgrade_do()
         CMD="yum $OPTIONS upgrade $*"
         ;;
     dnf-rpm|dnf5-rpm)
-        local OPTIONS="$(subst_option non_interactive -y) $(subst_option dryrun --assumeno) $__EPM_DNF_REPO_OPTIONS"
+        local OPTIONS="$(subst_option non_interactive -y) $__EPM_DNF_REPO_OPTIONS"
         # keep kernel modules for all installed kernels
         if [ "$BASEDISTRNAME" = "alt" ] ; then
             OPTIONS="$OPTIONS $(__alt_dnf_installonly_opt)"
         fi
-        CMD="$DNFCMD $OPTIONS upgrade"
-        # dnf returns error on --assumeno
-        local ignore_dryrun_error="$dryrun"
+        sudocmd_dnf $OPTIONS upgrade "$@"
+        return
         ;;
     snappy)
         CMD="snappy update"
@@ -22360,10 +23011,7 @@ __epm_upgrade_do()
         ;;
     esac
 
-    sudocmd $CMD "$@" && return
-    local RES=$?
-    [ -n "$ignore_dryrun_error" ] && return 0
-    return $RES
+    sudocmd $CMD "$@"
 
 }
 
@@ -22389,17 +23037,18 @@ case "$BASEDISTRNAME:$PMTYPE" in
     "alt:apt-rpm"|"alt:apm-rpm")
         [ -n "$@" ] || fatal "Missed package name or some provides"
         pkg="$(print_name "$@")"
+        set_aptcache
 
         if [ -z "$verbose" ] ; then
-            showcmd apt-cache whatdepends $pkg
+            showcmd $APTCACHE whatdepends $pkg
             if [ -n "$short" ] ; then
-                a= apt-cache whatdepends $pkg | grep "^  [^ ]" | sed -e "s|[0-9]*:||" | grep -E -v "(i586-|-debuginfo)" | sed -e 's|[@:].*||' -e "s|-[0-9].*||g" -e 's|^ *||' -e 's/\.32bit//g'
+                a= $APTCACHE whatdepends $pkg | grep "^  [^ ]" | sed -e "s|[0-9]*:||" | grep -E -v "(i586-|-debuginfo)" | sed -e 's|[@:].*||' -e "s|-[0-9].*||g" -e 's|^ *||' -e 's/\.32bit//g'
             else
-                a= apt-cache whatdepends $pkg | grep "^  [^ ]" | sed -e "s|[0-9]*:||" | grep -E -v "(i586-|-debuginfo)"
+                a= $APTCACHE whatdepends $pkg | grep "^  [^ ]" | sed -e "s|[0-9]*:||" | grep -E -v "(i586-|-debuginfo)"
             fi
             return
         fi
-        CMD="apt-cache whatdepends"
+        CMD="$APTCACHE whatdepends"
         docmd $CMD $pkg
         return
         ;;
@@ -22411,10 +23060,12 @@ pkg="$(print_name $pkg_names)"
 
 case $PMTYPE in
     apt-rpm)
-        CMD="apt-cache whatdepends"
+        set_aptcache
+        CMD="$APTCACHE whatdepends"
         ;;
     apt-dpkg|aptitude-dpkg)
-        CMD="apt-cache rdepends"
+        set_aptcache
+        CMD="$APTCACHE rdepends"
         ;;
     aptitude-dpkg)
         CMD="aptitude why"
@@ -22499,7 +23150,8 @@ __epm_whatprovides_installed()
         *-dpkg)
             # get providers list from apt-cache and filter to installed
             local providers
-            providers="$(apt-cache showpkg $pkg 2>/dev/null | sed -n '/^Reverse Provides:/,$ {/^Reverse Provides:/d; p}' | awk '{print $1}' | sort -u)"
+            set_aptcache
+            providers="$($APTCACHE showpkg $pkg 2>/dev/null | sed -n '/^Reverse Provides:/,$ {/^Reverse Provides:/d; p}' | awk '{print $1}' | sort -u)"
             [ -n "$providers" ] || return 1
             local p
             for p in $providers ; do
@@ -22877,7 +23529,7 @@ pkgtype()
         android) echo "apk" ;;
         alpine) echo "apk" ;;
         tinycorelinux) echo "tcz" ;;
-        voidlinux) echo "xbps" ;;
+        void|voidlinux) echo "xbps" ;;
         openwrt) echo "ipk" ;;
         cygwin) echo "tar.xz" ;;
         solus) echo "eopkg" ;;
@@ -22942,6 +23594,9 @@ normalize_name()
         "Red Hat Enterprise Linux Server")
             echo "RHEL"
             ;;
+        "Oracle Linux Server")
+            echo "OracleLinux"
+            ;;
         "ROSA Fresh"*|"ROSA Desktop Fresh"*)
             echo "ROSA"
             ;;
@@ -22962,6 +23617,9 @@ normalize_name()
             ;;
         "uos")
             echo "UOS"
+            ;;
+        "Void")
+            echo "VoidLinux"
             ;;
         *)
             #echo "${1// /}"
@@ -23025,6 +23683,10 @@ if distro os-release ; then
     DISTRIB_CODENAME="$VERSION_CODENAME"
     case "$VENDOR_ID" in
         ubuntu|reld|rhel|astra|manjaro|ublinux|redos|msvsphere|alteros|rockylinux|almalinux)
+            ;;
+        ol)
+            # Oracle Linux is RHEL based, but has ID_LIKE=fedora
+            VENDOR_ID="rhel"
             ;;
         *)
             if [ -n "$ID_LIKE" ] ; then
@@ -25662,7 +26324,8 @@ __aria2()
 {
     [ "$USEOUTPUTDIR" ] && set -- -d "$USEOUTPUTDIR" "$@"
     [ "$showprogress" ] && set -- --show-console-readout=true "$@"
-    # aria2 has no direct quiet flag, but --show-console-readout=false reduces output
+    # --show-progress overrides --quiet for aria2
+    [ "$quiet" ] && [ -z "$showprogress" ] && set -- --quiet=true "$@"
     if [ "$READTIMEOUT_VALUE" ] ; then
         docmd timeout "${READTIMEOUT_VALUE}s" $ARIA2 $EGET_ARIA2_OPTIONS "$@"
     else
@@ -25698,10 +26361,13 @@ url_sget()
        scat "$URL"
        return
     elif [ -n "$2" ] ; then
+       # aria2 -o is relative to the download dir (-d), so split the path
+       local OUTDIR="$(dirname "$2")"
+       local OUTNAME="$(basename "$2")"
        if [ -n "$TIMESTAMPING" ] ; then
-           __timestamping_download "$URL" "$2" "download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -o \"$2\" \"$URL\""
+           __timestamping_download "$URL" "$2" "download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -d \"$OUTDIR\" -o \"$OUTNAME\" \"$URL\""
        else
-           download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -o "$2" "$URL"
+           download_with_mirroring __aria2_download -x1 -s1 --allow-piece-length-change=false --allow-overwrite=true -d "$OUTDIR" -o "$OUTNAME" "$URL"
        fi
        return
     fi
@@ -26763,13 +27429,13 @@ create_archive()
 	local type="$(get_archive_type "$arc")"
 	case "$type" in
 		tar)
-			#docmd $HAVE_7Z a -l $arc "$@"
+			#run_7z a -l $arc "$@"
 			docmd tar cvf "$arc" "$@"
 			;;
 		*)
 			# https://bugzilla.altlinux.org/49852
 			# FIXME: creating .tar.* (.tar.gz) is not supported
-			docmd $HAVE_7Z a -snl "$arc" "$@"
+			run_7z a -snl "$arc" "$@"
 			#fatal "Not yet supported creating of $type archives"
 			;;
 	esac
@@ -26785,7 +27451,7 @@ get_7z_snld()
 	if [ -z "$__7z_snld_checked" ] ; then
 		__7z_snld_checked=1
 		local ver
-		ver=$($HAVE_7Z 2>&1 | sed -n 's/.*[Zz]ip.*[[:space:]]\([0-9]*\)\.\([0-9]*\).*/\1\2/p' | head -1)
+		ver=$(run_7z 2>&1 | sed -n 's/.*[Zz]ip.*[[:space:]]\([0-9]*\)\.\([0-9]*\).*/\1\2/p' | head -1)
 		[ "${ver:-0}" -ge 2501 ] && __7z_snld_flag="-snld"
 	fi
 	echo $__7z_snld_flag
@@ -26795,9 +27461,8 @@ extract_7z_to_subdir()
 {
 	local arc="$1"
 	local subdir="$2"
-	assure_7z
 	mkdir -p "$subdir" && cd "$subdir" || fatal
-	docmd $HAVE_7Z x -y $(get_7z_snld) "$arc"
+	run_7z x -y $(get_7z_snld) "$arc"
 }
 
 # Extract squashfs-based archives (squashfs, snap)
@@ -26850,6 +27515,29 @@ extract_makeself()
 	local subdir="$2"
 	mkdir -p "$subdir" && cd "$subdir" || fatal
 	extract_makeself_tar "$arc" | extract_tar_stdin
+}
+
+# Qt Installer Framework installers (.run) end with the magic cookie 0xc2630a1c99d668f8
+is_qtifw_installer()
+{
+	[ "$(tail -c 8 "$1" | od -An -tx1 | tr -d ' \n')" = "f868d6991c0a63c2" ]
+}
+
+# Extract Qt Installer Framework installers: components are embedded 7z archives
+# (do not run the installer, it runs the component scripts)
+extract_qtifw()
+{
+	local arc="$1"
+	local subdir="$2"
+	local tdir i
+	mkdir -p "$subdir" || fatal "Could not create extraction directory $subdir"
+	tdir="$(mktemp -d "$(realpath "$subdir")/UXXXXXXXX")" || fatal
+	run_7z x -t# -y -o"$tdir" "$arc" '*.7z' >/dev/null || fatal "Could not find components in Qt Installer Framework installer $arc"
+	for i in "$tdir"/*.7z ; do
+		[ -f "$i" ] || fatal "Could not find components in Qt Installer Framework installer $arc"
+		run_7z x -snl $(get_7z_snld) -y -o"$subdir" "$i" >/dev/null || fatal "Could not extract component $(basename "$i") from $arc"
+	done
+	rm -rf "$tdir"
 }
 
 # Extract AppImage archives
@@ -26949,6 +27637,59 @@ extract_flatpak()
 	rm -rf "$checkout_root" "$FLATPAK_REPO_DIR"
 }
 
+# Extract the filesystem payload only, without running package scripts.
+extract_deb()
+{
+	local arc="$1"
+	local subdir="$2"
+	if [ -n "$HAVE_7Z" ] ; then
+		local listing member tdir ret
+		# Some reduced 7-Zip builds cannot read ar/DEB archives.
+		if listing=$(run_7z l -tAr -slt -ba "$arc" 2>/dev/null) ; then
+			member=$(printf '%s\n' "$listing" | sed -n 's/^Path = //p' | grep -E '^data\.tar(\.(gz|xz|zst|bz2|lzma))?$')
+			[ -n "$member" ] && [ "$(printf '%s\n' "$member" | wc -l)" = 1 ] \
+				|| fatal "Can't find a unique supported data.tar member in $arc"
+			tdir=$(mktemp -d "${TMPDIR:-/tmp}/erc-deb.XXXXXXXX") || return 1
+			if run_7z x -tAr -so "$arc" "$member" > "$tdir/$member" ; then
+				mkdir -p "$subdir" || { rm -rf "$tdir"; return 1; }
+				# Use tar for the payload to preserve Unix permissions and links.
+				if [ "$member" = data.tar ] ; then
+					docmd tar -xpf "$tdir/$member" -C "$subdir"
+				else
+					( set -o pipefail; run_7z x -so "$tdir/$member" | tar -xp -C "$subdir" )
+				fi
+				ret=$?
+			else
+				ret=$?
+			fi
+			rm -rf "$tdir"
+			return "$ret"
+		fi
+	fi
+	if is_command dpkg-deb ; then
+		docmd dpkg-deb --extract "$arc" "$subdir"
+		return
+	fi
+
+	is_command ar || fatal "ar is required to extract DEB packages without dpkg-deb"
+	local members member
+	members=$(ar t "$arc") || return 1
+	member=$(printf '%s\n' "$members" | grep -E '^data\.tar(\.(gz|xz|zst|bz2|lzma))?$')
+	[ -n "$member" ] && [ "$(printf '%s\n' "$member" | wc -l)" = 1 ] \
+		|| fatal "Can't find a unique supported data.tar member in $arc"
+	local decomp
+	case "$member" in
+		*.gz) decomp="gzip -dc" ;;
+		*.xz|*.lzma) decomp="xz -dc" ;;
+		*.zst) decomp="zstd -dc" ;;
+		*.bz2) decomp="bzip2 -dc" ;;
+		*.tar) decomp="cat" ;;
+	esac
+	mkdir -p "$subdir" || return 1
+	# Propagate ar and decompressor errors, including a truncated stream.
+	( set -o pipefail; ar p "$arc" "$member" | $decomp | tar -xp -C "$subdir" )
+}
+
 # TODO: move to patool
 # Extract special archive types that are not supported by patool
 extract_special_archive()
@@ -26975,11 +27716,18 @@ extract_special_archive()
 	fi
 
 	case "$type" in
+		deb)
+			extract_deb "$arc" "$subdir" || fatal "Could not extract DEB package $arc"
+			;;
 		exe|dll)
 			extract_7z_to_subdir "$arc" "$subdir"
 			;;
 		run)
-			extract_makeself "$arc" "$subdir"
+			if is_qtifw_installer "$arc" ; then
+				extract_qtifw "$arc" "$subdir"
+			else
+				extract_makeself "$arc" "$subdir"
+			fi
 			;;
 		AppImage|appimage)
 			extract_appimage "$arc" "$subdir"
@@ -27066,7 +27814,7 @@ extract_by_type()
 			extract_command "tar -xhf" "$arc"
 			;;
 		*)
-			docmd $HAVE_7Z x -y "$arc" "$@"
+			run_7z x -y "$arc" "$@"
 			#fatal "Not yet supported extracting of $type archives"
 			;;
 	esac
@@ -27221,8 +27969,7 @@ list_archive()
 
 	# TODO: move to patool
 	if [ "$(get_archive_type "$arc" 2>/dev/null)" = "exe" ] ; then
-		assure_7z
-		docmd $HAVE_7Z l "$arc" || fatal
+		run_7z l "$arc" || fatal
 		return
 	fi
 
@@ -27241,7 +27988,7 @@ list_archive()
 	local type="$(get_archive_type "$arc")"
 	case "$type" in
 		*)
-			docmd $HAVE_7Z l "$arc" "$@"
+			run_7z l "$arc" "$@"
 			#fatal "Not yet supported listing of $type archives"
 			;;
 	esac
@@ -27255,8 +28002,7 @@ test_archive()
 
 	# TODO: move to patool
 	if [ "$(get_archive_type "$arc" 2>/dev/null)" = "exe" ] ; then
-		assure_7z
-		docmd $HAVE_7Z t "$arc" || fatal
+		run_7z t "$arc" || fatal
 		return
 	fi
 
@@ -27275,7 +28021,7 @@ test_archive()
 	local type="$(get_archive_type "$arc")"
 	case "$type" in
 		*)
-			docmd $HAVE_7Z t "$arc" "$@"
+			run_7z t "$arc" "$@"
 			#fatal "Not yet supported test of $type archives"
 			;;
 	esac
@@ -27301,6 +28047,10 @@ repack_special_archive()
 	local ftype="$(get_archive_type "$1")"
 	case "$ftype" in
 		run)
+			if is_qtifw_installer "$1" ; then
+				__repack_via_tmp "$1" "$2"
+				exit
+			fi
 			# makeself payload is already tar, just decompress
 			extract_makeself_tar "$1" > "$2"
 			exit
@@ -27327,13 +28077,13 @@ repack_archive()
 	local ttype="$(get_archive_type "$2")"
 	case "$ftype-$ttype" in
 		tar.*-tar|tgz-tar)
-			docmd $HAVE_7Z x -so "$1" > "$2"
+			run_7z x -so "$1" > "$2"
 			;;
 		tar-tar.*)
-			docmd $HAVE_7Z a -si "$2" < "$1"
+			run_7z a -si "$2" < "$1"
 			;;
 		tar.*-tar.*)
-			docmd $HAVE_7Z x -so "$1" | $HAVE_7Z a -si "$2"
+			run_7z x -so "$1" | run_7z a -si "$2"
 			;;
 		*)
 			__repack_via_tmp "$1" "$2"
@@ -27543,7 +28293,7 @@ case $cmd in
     b|-b|bench|benchmark)    # HELPCMD: do CPU benchmark
         #assure_cmd $HAVE_7Z
         # TODO: can be $HAVE_7Za?
-        docmd $HAVE_7Z b
+        run_7z b
         ;;
     search|grep)               # HELPCMD: search in files from archive
         docmd patool $verbose search "$@"
@@ -28762,7 +29512,7 @@ check_command()
         epm_cmd=full_upgrade
         direct_args=1
         ;;
-    release-upgrade|upgrade-release|upgrade-system|release-switch)  # HELPCMD: upgrade/switch whole system to the release in arg (default: next (latest) release)
+    release-upgrade|upgrade-release|upgrade-system|release-switch)  # HELPCMD: upgrade/switch whole system to the release in arg (default: next (latest) release), use --offline for Fedora offline upgrade with reboot
         epm_cmd=release_upgrade
         direct_args=1
         ;;
@@ -29062,14 +29812,6 @@ check_filenames()
         # hack for abs path: TODO: reasons
         elif { [ -f "$opt" ] && rhas "$opt" "[/\.]" ; } || { is_abs_path "$opt" && ! rhas "$opt" "[()]" ; } ; then
             has_space "$opt" && warning 'There are space(s) in filename $opt, it is not supported. Skipped' && continue
-            # resolve symlinks for correct access check by root
-            local resolved
-            resolved="$(realpath "$opt" 2>/dev/null)" || continue
-            if has_space "$resolved" ; then
-                warning "Resolved path of $opt has space(s), using symlink path"
-            else
-                opt="$resolved"
-            fi
             [ -n "$pkg_files" ] && pkg_files="$pkg_files $opt" || pkg_files="$opt"
         else
             has_space "$opt" && warning 'There are space(s) in package name $opt, it is not supported. Skipped.' && continue

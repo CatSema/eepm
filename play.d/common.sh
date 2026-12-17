@@ -75,8 +75,9 @@ epm_major_version()
 #}
 
 # support for direct run a play script
-if [ -x "../bin/epm" ] ; then
-    export PATH="$(realpath ../bin):$PATH"
+# check relative to the script dir: from /tmp ../bin/epm is the system /bin/epm
+if [ -x "$(dirname "$0")/../bin/epm" ] ; then
+    export PATH="$(realpath "$(dirname "$0")/../bin"):$PATH"
 fi
 
 # add to all epm calls
@@ -84,6 +85,25 @@ fi
 EPM="$(print_command_path epm)" || fatal
 epm()
 {
+    if [ -n "$print_url" ] ; then
+        local subcmd
+        for subcmd in "$@" ; do
+            case "$subcmd" in
+                --quiet|--inscript) continue ;;
+            esac
+            break
+        done
+        case "$subcmd" in
+            print|tool|status|installed|qp) ;;
+            assure)
+                # Check for the tool without installing or upgrading it.
+                [ "$1" = "assure" ] && [ "$#" -le 3 ] && is_command "$2" && return 0
+                print_url_not_supported
+                ;;
+            *) print_url_not_supported ;;
+        esac
+    fi
+
     #if [ "$1" = "tool" ] ; then
     #    __showcmd_shifted 1 "$@"
     [ "$1" = "--quiet" ] && shift && $EPM --quiet "$@" && return
@@ -189,6 +209,12 @@ warn_version_is_not_supported()
     fi
     echo -e "\nWarning: Specifying the version is not supported by vendor. Downloading latest version ...\n"
     VERSION="*"
+}
+
+print_url_not_supported()
+{
+    # epm play reports this separately from recipe failures.
+    exit 78
 }
 
 # set awaited pkgname to check with
@@ -720,12 +746,14 @@ is_repacked_package()
 
     epm status --installed $pkg >/dev/null 2>&1 || return 0
 
+    [ -n "$force" ] && return 0
+
     if ! epm status --supported $pkg ; then
+       # repacked check does not depend on the distro vendor
+       epm status --repacked $pkg && return 0
        echo "Status checking is not supported for $(epm print info -e). Skipping installed package check (use --force to override)."
        return 1
     fi
-
-    [ -n "$force" ] && return 0
 
     if epm status --original $pkg ; then
        echo "Package $pkg is already installed from repository (use --force to override it)."
@@ -739,6 +767,8 @@ is_repacked_package()
 
     if epm status --thirdparty $pkg ; then
        [ -n "$SKIPREPACK" ] && return 0
+       # on deb systems vendor deb packages are installed as is (see install_pkgurl)
+       [ "$PKGFORMAT" = "deb" ] && return 0
        echo "Package $pkg is already installed, packaged by vendor $(epm print field Vendor for $pkg)."
        return 1
     fi
@@ -762,6 +792,15 @@ is_repacked_packages()
     done
 }
 
+# Check if installed package is managed by us: repacked by epm,
+# or vendor package installed as is (on deb systems, see install_pkgurl, or with SKIPREPACK)
+__is_play_package()
+{
+    epm status --repacked "$1" >/dev/null 2>&1 && return 0
+    [ "$PKGFORMAT" = "deb" ] || [ -n "$SKIPREPACK" ] || return 1
+    epm status --thirdparty "$1" >/dev/null 2>&1
+}
+
 # Check if package is installed and managed by us (for --installed check)
 is_installed_by_play()
 {
@@ -771,7 +810,7 @@ is_installed_by_play()
 
     # Check exact package first
     if epm status --installed $pkg >/dev/null 2>&1 ; then
-        epm status --repacked $pkg >/dev/null 2>&1 && return 0
+        __is_play_package $pkg && return 0
     fi
 
     # If BASEPKGNAME and PRODUCTALT are set, check only valid alternatives
@@ -782,11 +821,11 @@ is_installed_by_play()
         if [ "$i" = "''" ] ; then
             # Check base package without suffix
             if epm status --installed "$BASEPKGNAME" >/dev/null 2>&1 ; then
-                epm status --repacked "$BASEPKGNAME" >/dev/null 2>&1 && return 0
+                __is_play_package "$BASEPKGNAME" && return 0
             fi
         else
             if epm status --installed "$BASEPKGNAME-$i" >/dev/null 2>&1 ; then
-                epm status --repacked "$BASEPKGNAME-$i" >/dev/null 2>&1 && return 0
+                __is_play_package "$BASEPKGNAME-$i" && return 0
             fi
         fi
     done
@@ -918,6 +957,12 @@ case "$1" in
     "--remove")
         #is_repacked_packages || exit 0
         # PKGNAME may contain several space-separated package names — pass them as separate args
+        # Apps installing several packages may define a get_remove_packages() function
+        # returning the additional packages (f.i., subpackages of a PRODUCTALT package).
+        if type get_remove_packages >/dev/null 2>&1 ; then
+            epm remove $(__lowpkgname "$PKGNAME") $(get_remove_packages)
+            exit
+        fi
         epm remove $(__lowpkgname "$PKGNAME")
         exit
         ;;
@@ -962,7 +1007,7 @@ case "$1" in
         # pass to run play code
         ;;
     "--run")
-        check_for_product_update "$1"
+        [ -n "$print_url" ] || check_for_product_update "$1"
         # pass to run play code
         ;;
     *)
@@ -977,7 +1022,7 @@ is_supported_arch "$SYSTEMARCH" || fatal "Only '$SUPPORTEDARCHES' architectures 
 #epm tool estrlist has_space "$PKGNAME" && fatal "play.d/common does not support a new packages in PKGNAME at all!"
 
 # skip install if there is package installed not via epm play
-is_repacked_packages $REPOPKGNAME || exit 0
+[ -n "$print_url" ] || is_repacked_packages $REPOPKGNAME || exit 0
 
 # hack for hplip
 [ "$PKGNAME" = "hplip-plugin" ] && VERSION="*" && RELEASE="*"
@@ -994,7 +1039,9 @@ fi
 [ -n "$VERSION" ] || VERSION="*"
 [ -n "$RELEASE" ] || RELEASE="*"
 
-echo
-echo "Installing $DESCRIPTION as $PKGNAME $pkgtext ..."
+if [ -z "$print_url" ] ; then
+    echo
+    echo "Installing $DESCRIPTION as $PKGNAME $pkgtext ..."
+fi
 
 export EEPM_INTERNAL_PKGNAME="$PKGNAME"

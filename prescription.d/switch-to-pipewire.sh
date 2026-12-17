@@ -21,7 +21,7 @@ display_help()
     exit
 }
 
-case "${3}" in
+case "$(get_prescription_option "$@")" in
 
     '--user' )
         is_root && fatal "User installation possible only without root"
@@ -57,6 +57,6 @@ a= systemctl $args mask pulseaudio
 #systemctl reboot
 
 echo "Done."
-if [[ $args == '--global' ]]; then
+if [ "$args" = '--global' ] ; then
     echo 'Just you need restart your session to use Pipeware'
 fi

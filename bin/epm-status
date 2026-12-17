@@ -77,6 +77,26 @@ __epm_vendor_ok_scripts()
     return $res
 }
 
+# check if the package is built by Etersoft Korinf build system
+# TODO: check Etersoft signature instead (Vendor and BuildHost can be faked)
+# args: package [vendor]
+__epm_korinf_built()
+{
+    local vendor="$2"
+    [ -n "$vendor" ] || vendor="$(epm print field Vendor for "$1" 2>/dev/null)"
+    [ "$vendor" = "Etersoft Korinf" ] && return 0
+
+    # Korinf builds for ALT have ALT vendor, but are built by Etersoft builder
+    local buildhost
+    buildhost="$(epm print field BuildHost for "$1" 2>/dev/null)"
+    case "$buildhost" in
+        builder.hasher.altlinux.org|builder*.etersoft.ru)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 #  check if the package is installed and the version is enough (if the version is specified)
 epm_status_installed()
 {
@@ -126,7 +146,7 @@ epm_status_supported() {
     local distro
     distro=$(epm print info -s)
     case "$distro" in
-        alt|redos|rosa*|mos|astra|fedora|debian|ubuntu)
+        alt|redos|rosa*|mos|astra|fedora|debian|ubuntu|almalinux|rhel)
             return 0
             ;;
         *)
@@ -173,6 +193,28 @@ epm_status_signed()
     esac
 }
 
+# check if the package is built by RHEL-family distro vendor (or EPEL)
+__epm_status_rhel_vendor()
+{
+    local pkg="$1"
+    local vendor="$(epm print field Vendor for "$pkg" 2>/dev/null)"
+    local release="$(epm print release from package "$pkg" 2>/dev/null)"
+
+    # 6.el10, 20.el10.alma.1, 12.el9_0
+    echo "$release" | grep -q "\.el[0-9]" || return 1
+
+    case "$vendor" in
+        "AlmaLinux"|"Rocky Enterprise Software Foundation"|"CentOS"|"Red Hat, Inc."|"Oracle America"|"Fedora Project")
+            return 0
+            ;;
+        "Koji")
+            # some CentOS Stream packages
+            [ "$DISTRNAME" = "CentOSStream" ] && return 0
+            ;;
+    esac
+    return 1
+}
+
 epm_status_original()
 {
     local pkg="$1"
@@ -180,6 +222,15 @@ epm_status_original()
     #is_installed $pkg || fatal "FIXME: implemented for installed packages as for now"
     local distribution="$(epm print field Distribution for "$pkg" 2>/dev/null )"
     local release="$(epm print release from package "$pkg" 2>/dev/null )"
+
+    case $BASEDISTRNAME in
+        almalinux|rhel)
+            epm_status_validate $pkg || return 1
+            epm_status_repacked $pkg && return 1
+            __epm_status_rhel_vendor $pkg
+            return
+            ;;
+    esac
 
     case $DISTRNAME in
         ALTLinux)
@@ -211,8 +262,11 @@ epm_status_original()
             epm_status_validate $pkg || return 1
             epm_status_repacked $pkg && return 1
 
-            echo "$distribution" | grep -q "RED SOFT" || return 1
-            echo "$release" | grep -q "el7" || return 1
+            # RED OS 7: Distribution: RED SOFT, release *.el7
+            # RED OS 8: Distribution: redos, Packager: RED SOFT, release *.red80
+            local packager="$(epm print field Packager for "$pkg" 2>/dev/null )"
+            echo "$distribution $packager" | grep -q "RED SOFT" || return 1
+            echo "$release" | grep -q -E "el7|red[0-9]" || return 1
             return 0
             ;;
         ROSA*|MOSDesktop)
@@ -292,6 +346,9 @@ epm_status_repacked()
 
             # In packages repackaged via alien maintainer equal to $USER, it is better to use the package description
             [ ! -z "$repacked" ] && return 0
+            # alien converted packages: Maintainer: root <support@eepm.ru>, Version: 3.5.16-epm1.repacked.1
+            epm print field Maintainer for "$pkg" 2>/dev/null | grep -q "<support@eepm.ru>" && return 0
+            epm print field Version for "$pkg" 2>/dev/null | grep -q -- "-epm[0-9]*\.repacked\." && return 0
             ;;
         *)
             fatal 'epm_status_repacked: unsupported $PKGNAME ($BASEDISTRNAME)'
@@ -330,8 +387,9 @@ epm_status_thirdparty()
         redos)
             epm_status_validate $pkg || return 1
 
-            echo "$distribution" | grep -q "^RED SOFT" && return 1
+            epm_status_original $pkg && return 1
             echo "$distribution" | grep -q "^EEPM" && return 1
+            epm_status_repacked $pkg && return 1
             return 0
             ;;
         rosa*|mos)
@@ -346,6 +404,13 @@ epm_status_thirdparty()
 
             echo "$distribution" | grep -q "^Fedora Project" && return 1
             echo "$distribution" | grep -q "^EEPM" && return 1
+            return 0
+            ;;
+        almalinux|rhel)
+            epm_status_validate $pkg || return 1
+
+            __epm_status_rhel_vendor $pkg && return 1
+            epm_status_repacked $pkg && return 1
             return 0
             ;;
         debian|ubuntu)

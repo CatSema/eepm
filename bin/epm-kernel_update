@@ -79,18 +79,26 @@ esac
 
     warmup_bases
 
-    update_repo_if_needed
-
-    info "Updating system kernel to the latest version..."
+    # change default kernel only, without update
+    case " $* " in
+        *" --set-default "*)
+            ;;
+        *)
+            update_repo_if_needed
+            info "Updating system kernel to the latest version..."
+            ;;
+    esac
 
     case $BASEDISTRNAME in
     "alt")
         # list kernels even without installed ones
+        # install the explicitly requested kernel (epm install kernel-image-6.12)
         case " $* " in
-            *" -l "*|*" --list "*|*" -h "*|*" --help "*)
+            *" -l "*|*" --list "*|*" -h "*|*" --help "*|*" -t "*|*" --type "*|*" -r "*|*" --release "*)
                 ;;
             *)
-                if ! a='' rpm -qa 'kernel-image-*' 2>/dev/null | grep -q . ; then
+                load_helper epm-sh-altlinux
+                if ! __alt_has_installed_kernels ; then
                     info "No installed kernel packages, skipping update"
                     return
                 fi

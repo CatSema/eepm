@@ -70,13 +70,17 @@ __epm_elf_requires()
     fi
 
     for i in $* ; do
-        if file -L "$i" | grep -q " ELF 32-bit " ; then
-            __epm_elf32_requires "$i"
-        elif file -L "$i" | grep -q " ELF 64-bit " ; then
-            __epm_elf64_requires "$i"
-        else
-            warning "Unknown ELF binary"
-        fi
+        case "$(get_elf_class "$i")" in
+            32)
+                __epm_elf32_requires "$i"
+                ;;
+            64)
+                __epm_elf64_requires "$i"
+                ;;
+            *)
+                warning 'Unknown ELF binary $i'
+                ;;
+        esac
     done
 }
 
@@ -132,13 +136,14 @@ case $PMTYPE in
             __epm_alt_rpm_requires $pkg_names
             return
         else
+            set_aptcache
             if [ -n "$verbose" ] ; then
-                CMD="apt-cache depends"
+                CMD="$APTCACHE depends"
             else
                 if [ -n "$short" ] ; then
-                    LC_ALL=C docmd apt-cache depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs | sed -e "s| .*||"
+                    LC_ALL=C docmd $APTCACHE depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs | sed -e "s| .*||"
                 else
-                    LC_ALL=C docmd apt-cache depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs
+                    LC_ALL=C docmd $APTCACHE depends $pkg_names | grep "Depends:" | sed -e 's|, |\n|g' -e "s|.*Depends: ||" -e "s|<\(.*\)>|\1|" | __epm_filter_out_base_alt_reqs
                 fi
                 return
             fi
@@ -207,7 +212,8 @@ case $PMTYPE in
             a='' dpkg -s $pkg_names | grep "^Depends:" | sed "s|^Depends:||g"
             return
         else
-            CMD="apt-cache depends"
+            set_aptcache
+            CMD="$APTCACHE depends"
         fi
         ;;
     emerge)

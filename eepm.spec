@@ -2,7 +2,7 @@
 
 %define _unpackaged_files_terminate_build 1
 Name: eepm
-Version: 3.64.70
+Version: 3.64.76
 Release: alt1
 
 Summary: Etersoft EPM package manager
@@ -54,11 +54,7 @@ Summary: Etersoft EPM package manager (repack requirements)
 Group: System/Configuration/Packaging
 Requires: %name = %EVR
 Requires: alien cpio dpkg patchelf
-%if "%_vendor" == "arch"
-Requires: 7zip
-%else
 Requires: 7-zip
-%endif
 %if "%_vendor" == "alt"
 Requires: eepm-rpm-build
 %else
@@ -188,6 +184,281 @@ EOF
 # metapackage, no files
 
 %changelog
+* Wed Dec 09 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.76-alt1
+- serv: fix --show-command-only (eterbug #20291)
+- epm update-kernel: build apt cache once per run for a regular user (eterbug #20585)
+- epm-sh-functions: add set_aptcache: read apt cache via passwordless sudo for a regular user, use it in update-kernel (eterbug #20585)
+- epm search, info, policy, whatdepends, list: use set_aptcache for fast apt-cache access by a regular user (eterbug #20585)
+- epm play davinci-resolve: add automatic Blackmagic download
+- epm update-kernel: query apt ids of the kernel image once (eterbug #20585)
+- epm repack opencode-desktop: support ai.opencode binary (since 2.4.5), do not duplicate Categories
+- epm: use set_aptcache for the rest of apt-cache calls (show, depends, rdepends, showpkg, list-extras, list-nodeps) (eterbug #20585)
+- epm play opencadstudio: added aarch64 builds
+- epm play wps-office: update int to 12 (eterbug #20630)
+- epm-check_updated_repo: save_installed_packages: append to installed-via-epm instead of overwriting
+- epm-check_updated_repo: save_installed_packages: save package names instead of package file paths
+- epm play: add sejda-desktop (Sejda PDF Desktop editor)
+- epm play: add android-sdk (Android SDK Command-line Tools)
+- epm repack.d/common.sh: mark_config_noreplace: replace config from deb conffiles
+- epm play: add gitflic-server (GitFlic self-hosted server, free on-premise build)
+- epm repack epson-inkjet-printer-201401w: link PPD dir to /usr/share/ppd
+- epm prescription switch-to-nvidia: drop packages missing in ALT repo (altbug #61627)
+- epm play: add epson-inkjet-printer-201401w (Epson L130/L220/L310/L360/L455 series printer driver)
+- epm play: add devilutionx (Diablo and Hellfire engine port, https://github.com/Etersoft/eepm/issues/874)
+- epm play gosplugin: add query string to bypass stale CDN cache (gh #877)
+
+* Thu Dec 03 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.75-alt1
+- epm play: added eclipse (Eclipse IDE, all EPP editions)
+- epm repack: pack a tar with yaml from packrules.list pack.d scripts without alien
+- epm-sh-functions: add get_elf_class(), detect ELF without the file utility
+- epm repack.d: use get_elf_class instead of the file utility
+- epm play sunshine: use the Fedora 43 build and epm play libicu77 instead of ICU from koji
+- epm repack Sunshine: support 2026.1127 (system Qt 6 tray, used libminiupnpc)
+- epm play: added solidcraft (eterbug #20288)
+- epm play: added anicraft (eterbug #20288)
+- epm play: added artcraft (eterbug #20288)
+- epm play: added materialcraft (eterbug #20288)
+- epm play: added texturecraft (eterbug #20288)
+- epm play: added yamusic-rs (eterbug #20302)
+- epm play gigaide: fix renamed upstream archive (eterbug #20340)
+- epm play renamemytvseries: fix download page and desktop launcher (eterbug #18588)
+- epm play figma-linux-next: use DEB on ALT (eterbug #20361)
+- epm repack portmaster2: fix service startup and GUI dependency (eterbug #20341)
+- epm play unigine-heaven, unigine-valley, unigine-superposition: fix download URLs (eterbug #20363)
+- epm play: add rutoken-plugin (rutoken plugin for digital signature in browsers)
+- epm play: add rtcontrolcenter (rutoken control center)
+- epm play: add rutoken-logon (os and domain logon with rutoken)
+- epm play: add kontur-plugin (kontur.plugin for cryptographic operations in skb kontur services)
+- epm play: add rms-viewer (rms remote access viewer)
+- epm play: add libicu71 (icu 71.1 runtime libraries for red os 8 apps)
+- epm play: add space-client (spacevm vdi thin client)
+- epm play: add breez (breez messenger client)
+- epm play: add sarma-player (sarma.player video player, demo version)
+- epm play: add cryptoarm-gost (file signing and encryption with gost cryptography)
+- epm play: add ideco-client (vpn and ztna client for ideco ngfw)
+- epm play: add distkontrol-usb-client (use usb devices over a network)
+- epm play: add nio-usb-client (nio-eusb usb hub over network client)
+- epm repack.d/common-java.sh: add ALT alternatives for JDK packages
+- epm play bellsoft-java11-full: switch to latest 11 from GitHub releases, add alternatives
+- epm play: add liberica-jdk (liberica jdk full with selectable lts version)
+- epm play: add axiomjdk-pro (axiom jdk pro with selectable lts version)
+- epm play: add pvs-studio (static code analyzer for c and c++)
+- epm play: add r7-graphics (r7 graphics diagram editor)
+- epm play: add nanolm (nanosoft license manager server for nanocad)
+- epm play: add t-flex-cad (t-flex cad parametric 2d/3d cad system)
+- epm-sh-create-rpm: escape '' in the file list generated from tarballs
+- epm play: add yuchat (corporate messenger)
+- epm play: add dion (video conferencing)
+- epm play: add joint (remote access, pro32connect/getscreen)
+- epm play: add svodly (personal and small business finance accounting)
+- epm play: add r7-fileexpress (r7 file-express, r7-disk desktop client)
+- epm play: add topomatic360 (bim/ifc model viewer)
+- epm play: add everty-desk (everty desk remote access, rustdesk based)
+- epm play: add trustviewer (free remote access)
+- epm play: add 10-strike-nmagent (10-strike network monitor agent service)
+- epm play: add artipic (raster graphics editor)
+- epm play: add cryptoarm-sign (digital signature and file encryption)
+- epm play: add vinteo-screencast (content sharing for vinteo videoconferencing)
+- epm play: add communigate-desktop (communigate pro desktop client, samoware successor)
+- epm play: add blitz-sc-plugin (blitz smart card plugin for browsers)
+- epm play: add pdfcommander (pdf viewer and editor)
+- epm play: add credo-viewer (tim credo viewer for credo projects)
+- epm play: add credo-3dviewer (tim credo 3d point cloud viewer)
+- epm play: add panorama-mini (gis panorama mini geographic information system)
+- epm play: add robbo-scratch (visual programming environment for robbo educational robotics)
+- epm play: add kesl (kaspersky endpoint security for linux, vendor package installed as is)
+- epm play: list vendor packages of SKIPREPACK apps as installed on rpm systems
+- epm full-upgrade: run epm play --update all with --force too (--force is inherited via EPM_OPTIONS)
+- epm upgrade, downgrade: abort when excluded package hold fails (eterbug #20444)
+- epm play: fail update all when version check fails (eterbug #20450)
+- epm repo pkgupdate: preserve other RPM architectures (eterbug #20447)
+- epm repo restore: restore deb822 sources files (eterbug #20448)
+- epm play tonkeeper: fix repacking on ALT Linux (eterbug #20457)
+- github ci: install zstd in Debian bootstrap (eterbug #18828)
+- epm repack: check Python ABI by CPython extension suffix (eterbug #20244)
+- epm repack: detect Python dependency package prefix (eterbug #20244)
+- epm repack: detect Python stdlib modules with a static fallback (eterbug #20244)
+- epm search: handle indented DNF5 results in short output
+- epm play portprotonqt: use upstream packages and fix Fedora dependencies
+- epm play: guard --print-url in install-only recipes (eterbug #20290)
+- epm pack protonup-qt: fix read-only AppImage permissions (eterbug #17377)
+- epm play abacusai: switch to standalone CLI package (eterbug #19029)
+- epm play: add abacusai-desktop (eterbug #19029)
+- epm play: added aws (eterbug #20478)
+- epm repo index: propagate architecture indexing failures (eterbug #20449)
+- epm-sh-functions: set_sudo: add run0 support (eterbug #20328)
+- serv edit: add run0 support
+- epm autoremove: allow on AstraLinux 1.8 and newer (eterbug #20410)
+- epm install: print commands for ALT task install with --show-command-only (eterbug #20446)
+- epm prescription: recognize options at any position (bug 20492)
+- epm prescription switch-to-pipewire: replace [[ bashism with POSIX test
+- epm prescription wine: recognize --only-i586 after play arguments
+- epm play.d/common.sh: look for bin/epm relative to the script dir, not the current dir
+- epm play: added mailcraft (eterbug #20483)
+- epm play: added notecraft (eterbug #20483)
+- epm play: add gigacode-cli (gigacode ai coding assistant cli)
+- epm play: add gigacode-desktop (gigacode ai assistant desktop app)
+- epm repack cnrdrvcups-ufr2-uk: patch libjbig soname in all cnjbig* binaries
+- epm play: add cnrdrvcups-ufr2lt (Canon UFR II LT printer driver)
+- epm repack cnrdrvcups-ufr2-uk: require libjbig.so.2.1 instead of installing it during repack
+- epm play: added herdr (eterbug #20530)
+- epm play: drop lolka
+
+* Wed Nov 25 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.74-alt1
+- epm release-upgrade: Fedora: upgrade the running system via distro-sync --allowerasing by default, add --offline (system-upgrade download --allowerasing and reboot, not possible in containers and chroot), require dnf-plugin-system-upgrade only for dnf4
+- erc: extract Qt Installer Framework installers (.run) via embedded 7z components, do not treat them as makeself
+- epm pack amnezia-vpn: extract Qt Installer Framework components via erc instead of running the installer (it runs post_install.sh via sudo on the host)
+- epm play: added crush (eterbug #19913)
+- epm pack kwi: copy all libUnion* libraries (nightly added libUnionQuickPrivate)
+- epm play.d/common.sh: treat vendor packages installed as is with SKIPREPACK as managed by epm play (fix --installed and --update)
+- epm play.d/common.sh: allow apps to remove additional packages via get_remove_packages()
+- epm play: add postgrespro-1c (PostgreSQL for 1C from Postgres Professional, major versions 14-18, installed from vendor packages as is)
+- epm play: add deepseek-harness-desktop (desktop app for DeepSeek Harness)
+- epm install: do not disable scripts in packages built by Etersoft Korinf (Vendor "Etersoft Korinf" or Etersoft builder BuildHost)
+- epm install, epm remove: warn that --noscripts is not supported for deb packages
+- epm play pgadmin4: use rhel-10 build for python 3.12 and as fallback (fedora-40 and fedora-42 repos are removed upstream)
+- github ci: declare workflow permissions (eterbug #18828)
+- github ci: expose PR test results (eterbug #18828)
+- github ci: enable Debian non-free repositories (eterbug #18828)
+- epm play epic-games-launcher: use deb package
+- epm play: add grok-bot (Grok Bot desktop agent from xAI)
+- epm play: suggest similar apps via substring match when fzf is missing
+- epm play: add Ceno Browser for Windows via Wine
+- epm repack rustdesk: support libxdo4 via xdotool dependency (fixes #866)
+- repack.d/common.sh: create_file: quote destination path (paths with spaces)
+- epm repack: preserve paths with spaces when scanning library dependencies
+- epm play libreoffice: use 3-part version in TDF download URL
+- epm play spo-anketa: update to 1.3.7, follow the new site build to find the download URL
+- epm play saby: fix startup and replace obsolete sbis-plugin (eterbug #19851)
+- epm play: added horizon launcher (eterbug #20136)
+- epm play: added agent-browser (eterbug #20066)
+- epm play: added agent-desktop (eterbug #20066)
+- epm play: added lightpanda (eterbug #20066)
+- epm play: added oh-my-pi (eterbug #20213)
+- merge pull request #869 from Boria138/omp
+- epm play code: do not fall back to 1.106.3 when libwebkit2gtk-4.1 is not installed
+- epm play: add FluxCast
+- epm repack mattermost-desktop: handle the renamed executable
+- epm play: add git-writer (git-backed markdown notes)
+- epm play: add ladybird (independent web browser)
+- epm play: added kilo-desktop (eterbug #20303)
+- epm play: add streamtube (native youtube client)
+
+* Fri Nov 06 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.73-alt1
+- epm play: add chimbabenchcl (OpenCL benchmark for CPU and GPU)
+- epm play hiddify: fix upstream url (eterbug #17865)
+- epm play dmde-con, dmde-gui: add beta edition (eterbug #17865)
+- epm play k3s: add prerelease edition (eterbug #17865)
+- epm play virtualbox: fix kernel module install (eterbug #17865)
+- epm play vostok-browser: fix pack layout (eterbug #17865)
+- epm play deltachat: use deb package on ALT (eterbug #17865)
+- epm play metasploit-framework: fix repack (eterbug #17865)
+- epm install: download package URLs via eget on pacman too (pacman -U <URL> requires the vendor key for the downloaded .sig, no IPFS support)
+- epm play: add craft-anything (explore how software works and build your own version)
+- epm play chatgpt: add Arch Linux package support (eterbug #19790)
+- epm-sh-backend: __get_alt_mirror_baseurl: keep http/https scheme of the configured repo for branch repos (apt-https may be not installed)
+- epm play mattermost-desktop: fix install of explicit version (RELEASE is unknown, find the package via get_github_url)
+- epm play common.sh: is_repacked_package: check --force before status support, allow repacked packages on distros without status support
+- epm status: add RHEL family support (AlmaLinux, Rocky, CentOS Stream, RHEL): original by vendor and .elN release, EPEL is original
+- distr_info: detect Oracle Linux as OracleLinux (RHEL based), not Fedora (it has ID_LIKE=fedora)
+- epm status: support RED OS 8 package fields (Distribution: redos, Packager: RED SOFT, release red80), thirdparty via original check
+- epm status: detect alien converted deb packages as repacked (Maintainer support@eepm.ru, Version -epmN.repacked.)
+- epm print: do not print rpm "package is not installed" message as a field value (rpm prints it to stdout)
+- epm play: added kwi (eterbug #19841)
+- eget: fix aria2 backend saving -O path relative to current dir (eepm#854)
+- eget: make aria2 backend respect -q
+- epm repack: generalize set_alt_alternatives
+- epm play: added Lolka X (eterbug #19883)
+- epm play: add bss-crypto-plugin (BSS Crypto Plugin for AB Rossiya bank Internet-Client)
+- epm play.d/common.sh: treat vendor deb packages installed as is as managed by epm play (fix --installed and --update on deb systems)
+- epm play: report skipped apps in --update instead of silent skip
+- epm play firefox: fix download (eterbug #17865)
+- epm play penpot-desktop: move to GitHub releases (eterbug #17865)
+
+* Thu Oct 29 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.72-alt1
+- release_commit: check SRPM before publishing tags
+- fix: avoid restarting full-upgrade after a no-op EPM update
+- repack: remove upstream repositories and signing keys
+- docs: keep agent instructions on the claude branch
+- erc: check backend availability only when needed
+- erc: extract deb payloads via 7-zip with dpkg-deb and ar fallbacks
+- epm repack smart-product-drivers: relocate binaries and libraries to paths without spaces
+- epm install: route pacman package urls to file installation
+- tests: cover remote package installation routing for pacman
+- epm play: added xodus-nexus (eterbug #19729)
+- epm play: added lumine-capture (eterbug #19728)
+- epm update-kernel: check initrd for the new kernel with sudo if /boot is inaccessible for a user
+- epm update-kernel: run installkernel again if initrd for the new kernel is not created
+- epm play: add koharu (ml-powered manga translator)
+- epm repack: convert all hyphens in version to plus before digit and to tilde otherwise, apply to EPM_REPACK_VERSION too
+- epm pack.d/generic-appimage.sh: take numeric build suffix into version, do not treat -amd64 as -a pre-release suffix
+- epm pack.d/generic-appimage.sh: report X-AppImage-Version not starting with a digit
+- eepm.spec: drop dead _vendor == arch check for 7zip require (Korinf maps 7-zip via pkgrepl)
+- epm prescription i586-fix: drop primus (removed from Sisyphus, closes Etersoft/eepm#702)
+- epm prescription i586-fix: add pipewire-libs (no sound in 32 bit games, closes Etersoft/eepm#701)
+- epm install: keep i586-only packages from ALT tasks, drop only i586- duplicates of 64 bit ones (closes Etersoft/eepm#604)
+- epm repo addkey: fix armored key dearmor on deb systems, put key to /etc/apt/trusted.gpg.d/<name>.gpg instead of deprecated apt-key
+- epm play: add kompas3d-study (KOMPAS-3D Study educational version)
+- epm-sh-backend: use deb822 system sources (*.sources) in temporary APT config for repo/package installs
+- epm repack.d: add rules for KOMPAS-3D Study packages (skip requires to libs bundled in other Ascon packages, add kompas-study-v25 command)
+- epm play kodik: fix package url and add aarch64 support (eterbug #17865) (#836)
+- epm play muse-code: fix versioned download (eterbug #17865) (#837)
+- epm play terax: fix package url and desktop entry (eterbug #17865) (#838)
+- epm play lemonade-server: fix installation (eterbug #17865) (#829)
+- epm play discord: assemble complete app from distro packages, disable updater (no runtime downloads)
+- epm play v2rayn: fix update and aarch64 support (eterbug #17865) (#840)
+- epm play dorion: select package by CEF availability (eterbug #17865) (#841)
+- epm play xnview, xnconvert: fix repack (eterbug #17865)
+- epm-sh-altlinux-contents-index: download contents_index.gz from the Etersoft mirror via https if rsync fails (do not fall back to the uncompressed 280M index)
+
+* Wed Oct 21 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.71-alt1
+- epm play whatsie: add missing Qt WebChannel dependency (eterbug #17865)
+- epm play openshot: fix repack (eterbug #17865)
+- epm install: fail if task repo is not available instead of installing packages from system repos
+- epm print binpkgfilelist: return real file names and compare sourcerpm exactly (eterbug #19698)
+- epm repo set: install curl before removing repos for dnf on ALT (needed to download mirror key)
+- epm update: check latest EPM version in Korinf directly, app-versions as fallback
+- epm release-upgrade: suggest 'epm release-upgrade TO' after failed upgrade, explain rpm disk space overestimation on big block fs (ZFS)
+- epm update-kernel: fail if initrd for the new kernel is not created (ALT bug 61092)
+- epm update-kernel: install explicitly requested kernel (-t/-r) even if no kernels are installed
+- epm update-kernel: compare kernel versions without flavour when searching the next flavour (ALT bug 51945)
+- epm remove-old-kernels: do not take the booted kernel as backup, keep the previous kernel if backup is not determined (ALT bug 53849)
+- epm remove-old-kernels: remove only the kernels listed in the command line (ALT bug 55852)
+- epm update-kernel: install modules installed for the booted kernel, not for older kernels of the flavour (ALT bug 29408)
+- epm remove-old-kernels: accept listed kernels with arch suffix (rpm -q output)
+- epm upgrade: use common task install code with epm install (task repos for dnf, TASK/pkg syntax)
+- epm install: support name=version for yum and dnf (exp_with_rpm_version, shared with update-kernel)
+- epm-sh-functions: add sudocmd_dnf (--assumeno in dry run mode, ignore its error), use it in install/upgrade/remove/autoremove/dedup
+- epm-sh-altlinux: add __alt_has_installed_kernels, use it in update-kernel and remove-old-kernels
+- epm install: drop get_current_kernel_flavour, use __ak_flavour_from_release for kernel module flavour
+- epm update-kernel: add --set-default to make an installed kernel default for boot (ALT bug 38888)
+- makefile: keep symlinks (play.d aliases) on install instead of copying targets
+- epm play: add epic-games-launcher (Epic Games Launcher, official AppImage)
+- tests: install curl and gettext explicitly in test_all.sh
+- epm-query: add resolve_installed_packages (names, virtual names, files; several providers after confirmation like dnf)
+- epm installed: add --resolve to print installed package names for package names, virtual names or files
+- epm mark: use resolve_installed_packages, ask before marking all providers of a virtual name (marked all silently before)
+- epm qf: retry usrmerged path for explicit file (dpkg knows only /usr/bin/bash), return dpkg -S error, skip diversions and split several owners
+- epm-query: resolve file paths to their owner packages via epm qf code (works on deb, uses link target for unowned symlinks)
+- epm: do not resolve file arguments with realpath (changed the owner of /bin/sh in queries, partially reverts 7b7b2f444)
+- epm install/upgrade: do not drop plain package names given together with task packages (installed from the repos)
+- distr_info: detect Void Linux by os-release (NAME=Void, vendor void)
+- epm repo enable/disable: do not require root when EPM_APT_SOURCES_ROOT or EPM_APT_SOURCES_LIST is set
+- epm full-upgrade: do not hide output of eepm package update
+- epm update: show commands and set timeouts for network requests when checking for the latest epm version
+- epm play orca-slicer: switch to OrcaSlicer/OrcaSlicer repo and new AppImage names (was stuck on old release), add aarch64
+- epm play: add qidistudio (QIDI Studio, slicer for QIDI 3D printers)
+- epm play photosuite: remove unavailable application (eterbug #17865)
+- epm play zcode-desktop: fix package name (eterbug #17865)
+- epm play waywallen: fix repack (eterbug #17865)
+- epm play: add Millennium
+- epm play orca-slicer: support old AppImage names for versions up to 2.2.0 (app-versions still has 2.2.0)
+- epm play: add vtcode (VT Code, Rust terminal coding agent)
+- epm play: add activinspire (Promethean ActivInspire for interactive whiteboards)
+- epm play activinspire: install Russian help and shared resources
+- repack: scan lib requires of files with spaces in path (/opt/SMART Technologies)
+- epm play: add smart-product-drivers (SMART Board drivers, eterbug #19724)
+
 * Thu Oct 15 2026 Ivan Mazhukin <vanomj@altlinux.org> 3.64.70-alt1
 - epm repo mirrors/change: support dnf on ALT in all repo modes
 - epm: support APT-RPM repos (type=apt-rpm) for dnf on ALT

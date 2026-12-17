@@ -49,12 +49,41 @@ __ak_apt_parse_version()
     echo "$v $bt"
 }
 
+# apt-cache with fast access to the package cache for a regular user (see set_aptcache)
+__ak_setup_apt_cache()
+{
+    __ak_is_dnf || set_aptcache --tmpcache
+}
+
+__ak_apt_cache()
+{
+    a='' ${APTCACHE:-apt-cache} $__EPM_APT_REPO_OPTIONS "$@"
+}
+
+# remembered apt ids of one package (see __ak_remember_repo_ids)
+__ak_repo_ids_name=''
+__ak_repo_ids=''
+
+# query apt ids of the package once: the kernel image is looked up both
+# for kernel versions and for its external modules
+__ak_remember_repo_ids()
+{
+    __ak_is_dnf && return 0
+    __ak_repo_ids_name=''
+    __ak_repo_ids="$(__ak_apt_repo_ids "$1")"
+    __ak_repo_ids_name="$1"
+}
+
 # print apt ids (name#version) for available in repo versions of the package
 __ak_apt_repo_ids()
 {
     local id
-    a='' apt-cache $__EPM_APT_REPO_OPTIONS pkgnames "$1#" 2>/dev/null | while read -r id ; do
-        a='' apt-cache $__EPM_APT_REPO_OPTIONS policy "$id" 2>/dev/null | grep -q -w 'pkglist$' && echo "$id"
+    if [ -n "$__ak_repo_ids_name" ] && [ "$1" = "$__ak_repo_ids_name" ] ; then
+        [ -z "$__ak_repo_ids" ] || echo "$__ak_repo_ids"
+        return 0
+    fi
+    __ak_apt_cache pkgnames "$1#" 2>/dev/null | while read -r id ; do
+        __ak_apt_cache policy "$id" 2>/dev/null | grep -q -w 'pkglist$' && echo "$id"
     done
 }
 
@@ -79,7 +108,7 @@ __ak_repo_kernels()
         return
     fi
     local name id
-    for name in $(a='' apt-cache $__EPM_APT_REPO_OPTIONS pkgnames 'kernel-image-' 2>/dev/null | grep '#' | grep -v -- '-debuginfo#' | sed -e 's|#.*||' | sort -u) ; do
+    for name in $(__ak_apt_cache pkgnames 'kernel-image-' 2>/dev/null | grep '#' | grep -v -- '-debuginfo#' | sed -e 's|#.*||' | sort -u) ; do
         for id in $(__ak_apt_repo_ids "$name") ; do
             echo "$name $(__ak_apt_parse_version "${id#*#}")"
         done
@@ -100,7 +129,7 @@ __ak_repo_modules()
         [ "$(__ak_apt_parse_version "${id#*#}" | cut -d' ' -f1)" = "$version" ] && echo "$id"
     done | head -n1)"
     [ -n "$id" ] || return 0
-    a='' apt-cache $__EPM_APT_REPO_OPTIONS whatdepends "$id" 2>/dev/null | grep "kernel-modules-.*-$flavour#" | \
+    __ak_apt_cache whatdepends "$id" 2>/dev/null | grep "kernel-modules-.*-$flavour#" | \
         sed -e 's|-[^-]*-[^-]*$||' -e 's|^ *||' | sort -u | while read -r id ; do
             echo "${id%%#*} $(__ak_apt_parse_version "${id#*#}" | cut -d' ' -f1)"
     done
@@ -113,27 +142,16 @@ __ak_install()
     local yes=''
     [ -n "$non_interactive" ] || [ -n "$force" ] && yes='-y'
     if __ak_is_dnf ; then
-        local items='' i modules=''
+        local i modules=''
         for i in "$@" ; do
-            case "$i" in
-                *=*)
-                    items="$items ${i%%=*}-${i#*=}"
-                    ;;
-                *)
-                    items="$items $i"
-                    ;;
-            esac
             case "$i" in
                 kernel-modules-*)
                     modules="$modules ${i%%=*}"
                     ;;
             esac
         done
-        sudocmd $DNFCMD $yes $(subst_option dryrun --assumeno) $(subst_option download_only --downloadonly) $(__alt_dnf_installonly_opt $modules) install $items
-        local RES=$?
-        # dnf returns error on --assumeno
-        [ -n "$dryrun" ] && return 0
-        return $RES
+        sudocmd_dnf $yes $(subst_option download_only --downloadonly) $(__alt_dnf_installonly_opt $modules) install $(echo "$*" | exp_with_rpm_version)
+        return
     fi
     sudocmd apt-get $__EPM_APT_REPO_OPTIONS install -o APT::Install::Virtual=true $yes $reinstall $(subst_option dryrun --simulate) $(subst_option download_only -d) "$@"
 }
@@ -144,15 +162,9 @@ __ak_remove()
     local yes=''
     [ -n "$non_interactive" ] || [ -n "$force" ] && yes='-y'
     if __ak_is_dnf ; then
-        local items='' i
-        for i in "$@" ; do
-            items="$items ${i%%=*}-${i#*=}"
-        done
         # dnf removes kernel modules for removed kernels as dependent packages
-        sudocmd $DNFCMD $yes $(subst_option dryrun --assumeno) remove $items
-        local RES=$?
-        [ -n "$dryrun" ] && return 0
-        return $RES
+        sudocmd_dnf $yes remove $(echo "$*" | exp_with_rpm_version)
+        return
     fi
     sudocmd apt-get $yes $(subst_option dryrun --simulate) remove "$@"
 }
@@ -246,9 +258,12 @@ __ak_max_version()
 }
 
 # print short names of installed external modules for the flavour (kernel-modules-<name>-<flavour>)
+# if kernel version $2 is set, only modules built for this kernel (they require kernel-image-<flavour> = version)
 __ak_installed_modules()
 {
-    a='' rpm -qa --qf '%{NAME}\n' "kernel-modules-*-$1" 2>/dev/null | sed -e "s|^kernel-modules-||" -e "s|-$1\$||" | sort -u
+    a='' rpm -qa --qf '[%{NAME} %{REQUIRENAME} %{REQUIREVERSION}\n]' "kernel-modules-*-$1" 2>/dev/null | \
+        awk -v k="kernel-image-$1" -v v="$2" '{ sub(/^[0-9]+:/, "", $3) } v == "" || ($2 == k && ($3 == v || index($3, v ":") == 1)) { print $1 }' | \
+        sed -e "s|^kernel-modules-||" -e "s|-$1\$||" | sort -u
 }
 
 # print stable flavours (x.y, std-def, un-def) with versions >= $1 from repo, the newest first
@@ -390,6 +405,8 @@ Options:
   -n, --dry-run        simulate install
   -d, --download-only  download packages, but do not install
   --no-kernel          exclude the kernel-image from install
+  --set-default KERNEL make the installed kernel default for boot (flavour for its latest kernel,
+                       6.12.10-6.12-alt1 or kernel-image-6.12-6.12.10-alt1)
 
 Run epm remove-old-kernels to uninstall unused kernels.
 '
@@ -401,7 +418,7 @@ epm_alt_update_kernel()
 {
     local ak_flavour='' ak_release='' ak_user_flavour=''
     local all='' list='' headers='' debuginfo='' firmware='' nokernel='' update=''
-    local addmodules='' delmodules='' opt
+    local addmodules='' delmodules='' set_default='' opt
     local interactive_select=''
     while [ -n "$1" ] ; do
         opt="$1"
@@ -444,6 +461,11 @@ epm_alt_update_kernel()
             --no-kernel)
                 nokernel=1
                 ;;
+            --set-default)
+                set_default="$2"
+                [ -n "$set_default" ] || fatal 'Kernel is not specified for --set-default'
+                shift
+                ;;
             -u|--update)
                 update=1
                 ;;
@@ -473,6 +495,12 @@ epm_alt_update_kernel()
         shift
     done
     [ -n "$release_arg" ] && __ak_parse_release "$release_arg"
+    __ak_setup_apt_cache
+
+    if [ -n "$set_default" ] ; then
+        __ak_set_default_kernel "$set_default"
+        return
+    fi
 
     if [ -n "$update" ] ; then
         docmd epm update || return
@@ -517,16 +545,20 @@ epm_alt_update_kernel()
 
     # get available kernels, switch to the next flavour if the current one is not available
     local kernels
+    __ak_remember_repo_ids "kernel-image-$kernel_flavour"
     kernels="$(__ak_repo_versions "kernel-image-$kernel_flavour")"
     if [ -z "$kernels" ] ; then
         info 'There are no available kernels with flavour $kernel_flavour'
         [ -z "$ak_user_flavour" ] || fatal 'Remove $ak_user_flavour to attempt an automatic upgrade.'
-        local current_kver="$uname_r"
+        # compare kernel versions only: 6.6.58-un-def-alt1 is newer than 6.6.58-alt1 for rpm (ALT bug 51945)
+        local current_kver
+        current_kver="$(__ak_version_from_release "$uname_r")"
         echo "$kernel_flavour" | grep -q -E '^[0-9]+\.[0-9]+$' && current_kver="$kernel_flavour"
         info 'Searching for a newer flavour (>= $current_kver) ...'
         kernel_flavour="$(__ak_next_flavours "$current_kver" | tail -n1)"
         [ -n "$kernel_flavour" ] || fatal "No newer flavours found. Use -t to select another flavour."
         info 'Upgrade to the next available flavour $kernel_flavour'
+        __ak_remember_repo_ids "kernel-image-$kernel_flavour"
         kernels="$(__ak_repo_versions "kernel-image-$kernel_flavour")"
     fi
 
@@ -590,9 +622,13 @@ epm_alt_update_kernel()
         allnames="$(estrlist exclude "$delmodules" "$allnames")"
     fi
 
+    # modules installed for the booted kernel, not for older kernels of the flavour (ALT bug 29408)
+    local booted_modules
+    booted_modules="$(__ak_installed_modules "$current_flavour" "$(__ak_version_from_release "$uname_r")")"
+
     # check if selected kernel has all external modules installed for the booted kernel
     local lost
-    lost="$(estrlist exclude "$allnames" "$(__ak_installed_modules "$current_flavour")")"
+    lost="$(estrlist exclude "$allnames" "$booted_modules")"
     lost="$(estrlist exclude "$delmodules" "$lost")"
     if [ -n "$lost" ] ; then
         warning 'Selected kernel does not have the following external module(s) which you have installed for your booted $current_flavour kernel:' $lost
@@ -604,7 +640,10 @@ epm_alt_update_kernel()
     if [ -n "$all" ] ; then
         selected="$allnames"
     else
-        selected="$(estrlist union "$(__ak_installed_modules "$kernel_flavour") $(__ak_installed_modules "$current_flavour") $addmodules")"
+        # all modules of another flavour we switch to (we can't boot it to update)
+        local flavour_modules=''
+        [ "$kernel_flavour" = "$current_flavour" ] || flavour_modules="$(__ak_installed_modules "$kernel_flavour")"
+        selected="$(estrlist union "$flavour_modules $booted_modules $addmodules")"
         if [ -n "$interactive_select" ] ; then
             assure_exists fzf
             local chosen
@@ -631,7 +670,7 @@ epm_alt_update_kernel()
     local needwork="$force$reinstall" i
     if [ -z "$needwork" ] ; then
         for i in $kernel_to_install $modules $extra ; do
-            a='' rpm -q "$(echo "$i" | sed -e 's|=|-|')" >/dev/null 2>&1 || needwork=1
+            a='' rpm -q "$(echo "$i" | exp_with_rpm_version)" >/dev/null 2>&1 || needwork=1
         done
     fi
     if [ -z "$needwork" ] ; then
@@ -641,21 +680,116 @@ epm_alt_update_kernel()
 
     __ak_install $kernel_to_install $modules $extra || fatal 'Failed to install kernel $kernel_flavour-$kmaxver packages'
     [ -n "$dryrun" ] || [ -n "$download_only" ] && return 0
+    [ -n "$kernel_to_install" ] && { __ak_check_initrd "kernel-image-$kernel_flavour-$kmaxver" || return ; }
     sync
     __ak_x11_setup_drv $selected
 }
 
-# print kernel release (as uname -r) of the latest kernel with uptime >= 1 day
+# the boot filetrigger (bootloader-utils) does nothing without /proc and /sys (chroot, image build)
+__ak_initrd_trigger_works()
+{
+    [ -d /proc/sys ] && [ -d /sys/class ] && [ -x /sbin/installkernel ]
+}
+
+# check initrd exists, with sudo if /boot is inaccessible for a user
+# args: bootdir kernel_release
+__ak_initrd_exists()
+{
+    if [ -x "$1" ] ; then
+        [ -s "$1/initrd-$2.img" ]
+    else
+        sudorun test -s "$1/initrd-$2.img"
+    fi
+}
+
+# initrd is created by rpm filetrigger (installkernel), its failure does not change apt/dnf exit code
+# (ALT bug 61092, 31027): check initrd for the installed kernel is really created,
+# run installkernel again if it is not (make-initrd errors are shown without apt output)
+# arg: kernel package name (kernel-image-FLAVOUR-VERSION-RELEASE)
+# Honors EPM_BOOT_DIR and EPM_INSTALLKERNEL for test isolation
+__ak_check_initrd()
+{
+    local kpkg="$1" vmlinuz kr
+    local bootdir="${EPM_BOOT_DIR:-/boot}" installkernel="${EPM_INSTALLKERNEL:-/sbin/installkernel}"
+    __ak_initrd_trigger_works || return 0
+    vmlinuz="$(a='' rpm -ql "$kpkg" 2>/dev/null | grep -m1 '^/boot/vmlinuz-')" || return 0
+    kr="${vmlinuz#/boot/vmlinuz-}"
+    __ak_initrd_exists "$bootdir" "$kr" && return 0
+    warning 'initrd $bootdir/initrd-$kr.img for the new kernel $kpkg is missing, trying to create it again.'
+    sudocmd "$installkernel" "$kr" && __ak_initrd_exists "$bootdir" "$kr" && return 0
+    warning 'initrd $bootdir/initrd-$kr.img for the new kernel $kpkg was not created (see make-initrd errors above).'
+    warning 'Do not reboot: the boot menu entry for the new kernel has no initrd.'
+    info 'Fix the errors and run # /sbin/installkernel $kr (or remove the kernel: # epm remove $kpkg)'
+    return 1
+}
+
+# print installed kernels as "flavour version buildtime" lines
+__ak_installed_kernels()
+{
+    a='' rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{BUILDTIME}\n' 'kernel-image-*' 2>/dev/null | grep -v -- "-debuginfo " | sed -e 's|^kernel-image-||'
+}
+
+# print "flavour version" of the installed kernel, installed kernels are on stdin ("flavour version buildtime" lines)
+# args: kernel (kernel-image-6.12-6.12.10-alt1[.x86_64], 6.12.10-6.12-alt1 or flavour) [release]
+# a flavour selects its latest installed kernel, unless the second arg is release
+__ak_resolve_installed_kernel()
+{
+    local k="$1" mode="$2" installed ver ak_flavour='' ak_release='' ak_user_flavour=''
+    installed="$(cat)"
+    if [ "$mode" != "release" ] && echo "$installed" | grep -q "^${k#kernel-image-} " ; then
+        ak_flavour="${k#kernel-image-}"
+        ver="$(echo "$installed" | grep "^$ak_flavour " | cut -d' ' -f2,3 | __ak_max_line | cut -d' ' -f1)"
+        echo "$ak_flavour $ver"
+        return
+    fi
+    # strip arch from rpm -q output
+    k="$(echo "$k" | sed -E -e 's/\.(x86_64|i586|aarch64|armh|ppc64le|riscv64|loongarch64|e2k(v[0-9]+)?|noarch)$//')"
+    __ak_parse_release "$k"
+    [ -n "$ak_flavour" ] || fatal 'Kernel $k is not installed. Use an installed flavour or kernel-image-FLAVOUR-VERSION-RELEASE format.'
+    echo "$installed" | grep -q "^$ak_flavour $ak_release\( \|\$\)" || fatal 'Kernel kernel-image-$ak_flavour-$ak_release is not installed.'
+    echo "$ak_flavour $ak_release"
+}
+
+# make the installed kernel default: installkernel switches /boot/vmlinuz and /boot/initrd.img links
+# (the first boot menu entry uses them) without rebuilding initrd (ALT bug 38888)
+# Honors EPM_BOOT_DIR and EPM_INSTALLKERNEL for test isolation
+__ak_set_default_kernel()
+{
+    local fr kpkg vmlinuz kr saved
+    local bootdir="${EPM_BOOT_DIR:-/boot}" installkernel="${EPM_INSTALLKERNEL:-/sbin/installkernel}"
+    fr="$(__ak_installed_kernels | __ak_resolve_installed_kernel "$1")" || return
+    kpkg="kernel-image-${fr% *}-${fr#* }"
+    vmlinuz="$(a='' rpm -ql "$kpkg" 2>/dev/null | grep -m1 '^/boot/vmlinuz-')" || fatal 'Can'"'"'t find kernel image in $kpkg package.'
+    kr="${vmlinuz#/boot/vmlinuz-}"
+    [ -x "$installkernel" ] || fatal 'There is no $installkernel, install bootloader-utils package.'
+    sudocmd "$installkernel" --keep-initrd "$kr" || fatal 'Failed to set $kpkg as default kernel.'
+
+    # GRUB_DEFAULT=saved: the remembered entry overrides the first one
+    if [ -s "$bootdir/grub/grubenv" ] && is_command grub-editenv ; then
+        saved="$(a='' grub-editenv "$bootdir/grub/grubenv" list 2>/dev/null | sed -n -e 's|^saved_entry=||p')"
+        case "$saved" in
+            ''|0|gnulinux-simple-*)
+                ;;
+            *)
+                info 'Resetting saved GRUB entry $saved to boot the first menu entry'
+                sudocmd grub-editenv "$bootdir/grub/grubenv" unset saved_entry
+                ;;
+        esac
+    fi
+    info 'Default kernel is $kpkg ($kr).'
+}
+
+# print kernel release (as uname -r) of the latest kernel with uptime >= 1 day except the booted one $1
 __ak_backup_kernel_release()
 {
     [ -f /var/log/wtmp ] || return
-    a='' last -a reboot 2>/dev/null | awk '$ 10 ~ /+/ {print $11; exit }'
+    a='' last -a reboot 2>/dev/null | awk -v cur="$1" '$ 10 ~ /+/ && $ 11 != cur {print $11; exit }'
 }
 
 epm_alt_remove_old_kernels_help()
 {
     message 'epm remove-old-kernels - remove old kernels (the same as remove-old-kernels)
-Usage: epm remove-old-kernels [options]
+Usage: epm remove-old-kernels [options] [kernel...]
 
 Options:
   -f, -y, --force   do not ask for removal confirmation
@@ -664,6 +798,9 @@ Options:
   -a, --all         remove old kernels for all flavours (keep latest for each one)
   -A, --purge       purge other flavours
   --no-backup       do not keep the backup kernel
+
+Kernels can be listed as kernel-image-6.12-6.12.111-alt1 or 6.12.111-6.12-alt1 (uname -r format),
+then only these kernels will be removed.
 
 Note: currently booted and backup kernels will not be removed.
 The backup kernel is the latest kernel with uptime of more than a day.
@@ -676,7 +813,7 @@ All numeric kernels (x.y) are considered to be a single flavour.
 # options are the same as for remove-old-kernels
 epm_alt_remove_old_kernels()
 {
-    local kernel_flavour='' all='' nobackup='' opt
+    local kernel_flavour='' all='' nobackup='' kernels='' opt
     while [ -n "$1" ] ; do
         opt="$1"
         case "$opt" in
@@ -703,8 +840,11 @@ epm_alt_remove_old_kernels()
             -f|-y|--force)
                 force="--force"
                 ;;
-            *)
+            -*)
                 fatal 'Unknown option $opt for remove-old-kernels'
+                ;;
+            *)
+                kernels="$kernels $opt"
                 ;;
         esac
         shift
@@ -722,7 +862,22 @@ epm_alt_remove_old_kernels()
 
     # installed kernels as "flavour version buildtime" lines
     local all_kernels
-    all_kernels="$(a='' rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{BUILDTIME}\n' 'kernel-image-*' 2>/dev/null | grep -v -- "-debuginfo " | sed -e 's|^kernel-image-||')"
+    all_kernels="$(__ak_installed_kernels)"
+
+    # remove the listed kernels only (ALT bug 55852)
+    if [ -n "$kernels" ] ; then
+        local k fr package remove='' remove_items=''
+        for k in $kernels ; do
+            fr="$(echo "$all_kernels" | __ak_resolve_installed_kernel "$k" release)" || return
+            package="kernel-image-${fr% *}-${fr#* }"
+            [ "$package" = "$current_kernel_package" ] && fatal 'Kernel $package is currently booted, it can'"'"'t be removed.'
+            remove="$remove $package"
+            remove_items="$remove_items kernel-image-${fr% *}=${fr#* }"
+        done
+        message "Will be removing kernels:" $remove
+        __ak_remove $remove_items
+        return
+    fi
 
     if [ -z "$kernel_flavour" ] && echo "$current_flavour" | grep -q -E '^[0-9]+\.[0-9]+$' ; then
         # booted into one of x.y flavours
@@ -743,12 +898,17 @@ epm_alt_remove_old_kernels()
     local backup_package=''
     if [ -z "$nobackup" ] ; then
         local backup_release
-        backup_release="$(__ak_backup_kernel_release)"
-        if [ -n "$backup_release" ] && [ "$backup_release" != "$uname_r" ] ; then
+        backup_release="$(__ak_backup_kernel_release "$uname_r")"
+        if [ -n "$backup_release" ] ; then
             backup_package="$(a='' rpm -qf --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' "/lib/modules/$backup_release/kernel" 2>/dev/null)" || backup_package=''
             [ -n "$backup_package" ] && info 'Previous kernel with uptime more than a day: $backup_package (backup)'
-        elif [ -z "$backup_release" ] ; then
-            warning "Backup kernel is not determined."
+        fi
+        # wtmp can be rotated or flooded by audit: keep the newest kernel except the booted one (ALT bug 53849)
+        if [ -z "$backup_package" ] ; then
+            backup_package="$(echo "$all_kernels" | while read -r f v bt ; do
+                    [ -n "$f" ] && [ "kernel-image-$f-$v" != "$current_kernel_package" ] && echo "$v ${bt:-0} $f"
+                done | __ak_max_line | awk '{print "kernel-image-" $3 "-" $1}')"
+            [ -n "$backup_package" ] && warning 'Backup kernel is not determined, keep the previous kernel $backup_package.'
         fi
     fi
 

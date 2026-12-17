@@ -138,14 +138,6 @@ epm_install_files_alt()
     sudocmd rpm -Uvh $replacepkgs $(subst_option dryrun --test) $force $noscripts $nodeps $files && save_installed_packages $files
 }
 
-get_current_kernel_flavour()
-{
-    rrel=$(uname -r)
-    rflv=${rrel#*-}
-    rflv=${rflv%-*}
-    echo "$rflv"
-}
-
 # print "module flavour" for kernel-modules-<module>[-<flavour>]
 __epm_alt_kernel_module_flavour()
 {
@@ -157,7 +149,8 @@ __epm_alt_kernel_module_flavour()
             return
         fi
     done
-    echo "$n $(get_current_kernel_flavour)"
+    load_helper epm-sh-altlinux-kernel
+    echo "$n $(__ak_flavour_from_release "$(__ak_uname_r)")"
 }
 
 # install kernel-modules-<module>[-<flavour>] with the latest kernel via update-kernel logic
@@ -257,10 +250,12 @@ prepare_task_packages()
     #   installlist             — final list of packages to install
     #   requested_task_packages — packages explicitly requested from a task
     #   unique_tasks            — unique task names from args
+    #   plain_packages          — package names given without a task (from the repos)
 
     installlist=""
     requested_task_packages=""
     unique_tasks=""
+    plain_packages=""
     local seen_tasks=""
     local task_packages=""
 
@@ -269,7 +264,10 @@ prepare_task_packages()
         local task="$(get_tasknumber_from_arg "$arg")"
         local pkg="$(get_pkgname_from_taskarg "$arg")"
 
-        [ -n "$task" ] || continue
+        if [ -z "$task" ] ; then
+            plain_packages="$plain_packages $arg"
+            continue
+        fi
 
         # Fetch task packages once per unique task
         if ! echo " $seen_tasks " | grep -q " $task "; then
@@ -314,9 +312,74 @@ __epm_download_alt_task_files()
 
 __epm_install_alt_task_files()
 {
+    local names="$1" f task_names=''
     load_helper epm-install
     __epm_download_alt_task_files "$@"
-    epm_install_files $task_files
+    epm_install_files $task_files || return
+    # install packages missed in the task(s) (f.i., plain names from the repos) by names
+    for f in $task_files ; do
+        task_names="$task_names $(epm print name for package "$f")"
+    done
+    names="$(estrlist exclude "$task_names" "$names")"
+    [ -z "$names" ] || epm_install_names $names
+}
+
+# hack: drop -devel packages from the task package list to avoid package provided by multiple packages
+__epm_alt_task_drop_devel()
+{
+    estrlist reg_exclude ".*-devel .*-devel-static .*-checkinstall .*-debuginfo" "$1"
+}
+
+# drop i586-NAME packages from the task package list if NAME is in the list too
+# (keep packages built for i586 only)
+__epm_alt_task_drop_i586_dups()
+{
+    local i res=''
+    for i in $1 ; do
+        case "$i" in
+            i586-*)
+                estrlist contains "${i#i586-}" "$1" && continue
+                ;;
+        esac
+        res="$res $i"
+    done
+    echo $res
+}
+
+# install packages from the list $1 from task(s) $2... with dependencies from the system repos
+__epm_install_alt_task_list()
+{
+    local installlist="$1" res
+    shift
+
+    # print commands only: don't update indexes or download/install packages
+    if [ -n "$show_command_only" ] ; then
+        local task
+        load_helper epm-install-print-command
+        for task in "$@" ; do
+            echo "epm repo add $task"
+        done
+        echo "epm update"
+        epm_print_install_names_command $installlist
+        return
+    fi
+
+    load_helper epm-sh-backend
+    if [ "$PMTYPE" != "apt-rpm" ] ; then
+        # dnf without APT-RPM repos support: install task packages as files
+        if ! __alt_dnf_supports_aptrpm ; then
+            __epm_install_alt_task_files "$installlist" "$@"
+            return
+        fi
+        __use_tmp_dnf_for_tasks "$@" || return 1
+        (pkg_names="$installlist" epm_install)
+        res=$?
+        __EPM_DNF_REPO_OPTIONS=''
+        return $res
+    fi
+
+    __use_tmp_apt_for_tasks "$@" || return 1
+    (pkg_names="$installlist" epm_install)
 }
 
 epm_install_alt_tasks()
@@ -327,21 +390,20 @@ epm_install_alt_tasks()
 
     [ -n "$verbose" ] && info "Packages from task(s): $installlist"
 
+    # skip i586- packages duplicating 64 bit ones on install
+    installlist="$(__epm_alt_task_drop_i586_dups "$installlist")"
+
     if [ -n "$full" ] ; then
         installlist="$(estrlist reg_exclude ".*-checkinstall .*-debuginfo" "$installlist")"
     else
-        # hack: drop -devel packages to avoid package provided by multiple packages
-        installlist="$(estrlist reg_exclude ".*-devel .*-devel-static .*-checkinstall .*-debuginfo" "$installlist")"
-        # Keep packages explicitly requested as task/PACKAGE.  In particular,
-        # a task may be used to install a -devel subpackage.
-        installlist="$(estrlist union "$installlist $requested_task_packages")"
+        installlist="$(__epm_alt_task_drop_devel "$installlist")"
     fi
+    # Keep packages explicitly requested as task/PACKAGE.  In particular,
+    # a task may be used to install a -devel or i586- subpackage.
+    installlist="$(estrlist union "$installlist $requested_task_packages")"
 
-    # TODO: need we this option?
-    #if [ -z "$force" ] ; then
-    #    # skip i586- on install
-    installlist="$(estrlist reg_exclude "i586-.*" "$installlist")"
-    #fi
+    # plain package names (without a task) are installed from the repos as is
+    installlist="$(estrlist union "$installlist $plain_packages")"
 
     [ -n "$verbose" ] && info "Packages to install: $installlist"
 
@@ -350,24 +412,5 @@ epm_install_alt_tasks()
         return 22
     fi
 
-    if [ "$PMTYPE" != "apt-rpm" ] ; then
-        # dnf reads APT-RPM repos: install from the task repos with dependencies from the system repos
-        if __alt_dnf_supports_aptrpm ; then
-            local res
-            load_helper epm-sh-backend
-            __use_tmp_dnf_for_tasks $unique_tasks || return 1
-            (pkg_names="$installlist" epm_install)
-            res=$?
-            __EPM_DNF_REPO_OPTIONS=''
-            return $res
-        fi
-        __epm_install_alt_task_files "$installlist" $unique_tasks
-        return
-    fi
-
-    local res
-    __use_tmp_apt_for_tasks $unique_tasks || return 1
-    (pkg_names="$installlist" epm_install)
-    res=$?
-    return $res
+    __epm_install_alt_task_list "$installlist" $unique_tasks
 }
